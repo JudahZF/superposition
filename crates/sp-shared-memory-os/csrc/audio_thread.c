@@ -15,7 +15,14 @@ typedef struct {
 } SpAudioThreadPolicy;
 
 static int sp_mach_error(kern_return_t status) {
-    return status == KERN_SUCCESS ? 0 : EIO;
+    switch (status) {
+    case KERN_SUCCESS:
+        return 0;
+    case KERN_INVALID_ARGUMENT:
+        return EINVAL;
+    default:
+        return EIO;
+    }
 }
 
 int superposition_audio_thread_policy_leave(void *opaque);
@@ -91,8 +98,17 @@ int superposition_audio_thread_policy_enter(void *opaque, uint32_t frames,
     if (period_ticks < 4 || period_ticks > UINT32_MAX) {
         return ERANGE;
     }
+    // XNU rejects a computation below its 50 us minimum real-time quantum. A quarter of a
+    // 12-frame cycle at 96 kHz (125 us) is only 31 us, so raise it to the minimum; the
+    // constraint check below still keeps it within half the period.
+    const __uint128_t min_computation_ticks =
+        ((__uint128_t)50000ULL * timebase.denom + timebase.numer - 1) / timebase.numer;
+    __uint128_t computation_ticks = (period_ticks + 3) / 4;
+    if (computation_ticks < min_computation_ticks) {
+        computation_ticks = min_computation_ticks;
+    }
     const uint32_t period = (uint32_t)period_ticks;
-    const uint32_t computation = (uint32_t)((period_ticks + 3) / 4);
+    const uint32_t computation = (uint32_t)computation_ticks;
     const uint32_t constraint = (uint32_t)((period_ticks + 1) / 2);
     if (computation == 0 || computation > constraint || constraint > period) {
         return ERANGE;
