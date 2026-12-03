@@ -1,6 +1,6 @@
-//! Remote operation: `--serve` serves the Superposition web UI and engine status
-//! over loopback HTTP without opening a local window; `--connect` opens the
-//! Tauri 3 + CEF window pointed at a served engine.
+//! Remote operation: `--serve` runs the engine without a window and serves the web UI and the
+//! host API (`POST /api/call`) over loopback HTTP; `--connect` opens an unprivileged Tauri 3 +
+//! CEF window on a served engine, whose UI then calls that API over HTTP.
 //!
 //! ```text
 //! superposition --serve [--bind 127.0.0.1:PORT] [--name NAME] [--web DIR]
@@ -22,7 +22,10 @@ use std::{
 
 use sp_session::SessionController;
 
-use crate::{ProductRuntime, default_application_support, default_session_root};
+use crate::{
+    ProductRuntime, default_application_support, default_session_root,
+    host::{self, HostHandle},
+};
 
 /// Default HTTP port for `--serve` and `--connect`.
 pub(crate) const DEFAULT_PORT: u16 = 48_220;
@@ -201,47 +204,170 @@ fn load_web_files(dir: &Path) -> Result<HashMap<String, (&'static str, Vec<u8>)>
     Ok(out)
 }
 
+/// Largest accepted request head and body.
+const MAX_HEAD_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    /// Lower-case names.
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(candidate, _)| candidate == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let head_end = loop {
+        if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end;
+        }
+        if buffer.len() > MAX_HEAD_BYTES {
+            return None;
+        }
+        let read = stream.read(&mut chunk).ok().filter(|read| *read > 0)?;
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let head = std::str::from_utf8(&buffer[..head_end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let mut request_line = lines.next()?.split_whitespace();
+    let method = request_line.next()?.to_owned();
+    let path = request_line.next()?.split('?').next()?.to_owned();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
+        .collect();
+    let length = headers
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .map_or(Some(0), |(_, value)| value.parse::<usize>().ok())
+        .filter(|length| *length <= MAX_BODY_BYTES)?;
+    let mut body = buffer.split_off(head_end + 4);
+    while body.len() < length {
+        let read = stream.read(&mut chunk).ok().filter(|read| *read > 0)?;
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(length);
+    Some(HttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+}
+
+const JSON: &str = "application/json; charset=utf-8";
+const TEXT: &str = "text/plain; charset=utf-8";
+
+/// Whether a call may operate the host: a JSON body, so a cross-site page cannot send it
+/// without a CORS preflight (which this server never grants), and a loopback `Host`, so DNS
+/// rebinding cannot reach it. A TLS reverse proxy must forward with a loopback `Host`.
+fn call_allowed(request: &HttpRequest) -> bool {
+    let json = request
+        .header("content-type")
+        .is_some_and(|kind| kind.starts_with("application/json"));
+    let host = request.header("host").unwrap_or_default();
+    let host_name = if host.starts_with('[') {
+        host.split_once(']').map_or(host, |(name, _)| name)
+    } else {
+        host.rsplit_once(':').map_or(host, |(name, _)| name)
+    };
+    json && is_loopback_host_str(host_name)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallRequest {
+    method: String,
+    #[serde(default)]
+    params: serde_json::Value,
+}
+
+/// Runs `POST /api/call`: `{method, params}` in, the result JSON out, or `{error}` with 422.
+fn api_call(host: &HostHandle, request: &HttpRequest) -> (&'static str, Vec<u8>) {
+    let result = serde_json::from_slice::<CallRequest>(&request.body)
+        .map_err(|error| format!("invalid call: {error}"))
+        .and_then(|call| host.call(&call.method, call.params));
+    let (status, value) = match result {
+        Ok(value) => ("200 OK", value),
+        Err(error) => (
+            "422 Unprocessable Content",
+            serde_json::json!({ "error": error }),
+        ),
+    };
+    (status, serde_json::to_vec(&value).unwrap_or_default())
+}
+
+/// `/api/status`: who is serving and the session's headline state.
+fn status_json(name: &str, host: &HostHandle) -> Vec<u8> {
+    let snapshot = host
+        .call("snapshot", serde_json::Value::Null)
+        .unwrap_or_default();
+    serde_json::to_vec(&serde_json::json!({
+        "name": name,
+        "racks": snapshot["racks"].as_array().map_or(0, Vec::len),
+        "dirty": snapshot["session"]["dirty"],
+        "engine": snapshot["engine"]["state"],
+    }))
+    .unwrap_or_default()
+}
+
 fn handle_http(
     mut stream: TcpStream,
     files: &HashMap<String, (&'static str, Vec<u8>)>,
-    status_json: &[u8],
+    name: &str,
+    host: &HostHandle,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let mut buf = [0_u8; 4096];
-    let Ok(read) = stream.read(&mut buf) else {
+    let Some(request) = read_request(&mut stream) else {
+        respond(&mut stream, "400 Bad Request", TEXT, b"bad request\n");
         return;
     };
-    let head = String::from_utf8_lossy(&buf[..read]);
-    let mut parts = head.lines().next().unwrap_or_default().split_whitespace();
-    let method = parts.next().unwrap_or_default();
-    let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or("/");
-
-    let (status, kind, body): (&str, &str, &[u8]) = if method != "GET" {
-        (
-            "405 Method Not Allowed",
-            "text/plain; charset=utf-8",
-            b"GET only\n",
-        )
-    } else if path == "/api/status" {
-        ("200 OK", "application/json; charset=utf-8", status_json)
-    } else {
-        let key = path.strip_prefix('/').unwrap_or("");
-        let key = if key.is_empty() { "index.html" } else { key };
-        if let Some((kind, body)) = files.get(key) {
-            ("200 OK", kind, body)
-        } else {
-            ("404 Not Found", "text/plain; charset=utf-8", b"not found\n")
+    match (request.method.as_str(), request.path.as_str()) {
+        ("POST", "/api/call") if call_allowed(&request) => {
+            let (status, body) = api_call(host, &request);
+            respond(&mut stream, status, JSON, &body);
         }
-    };
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    let _ = stream.write_all(response.as_bytes());
-    let _ = stream.write_all(body);
+        ("POST", "/api/call") => respond(&mut stream, "403 Forbidden", TEXT, b"forbidden\n"),
+        ("GET", "/api/status") => {
+            respond(&mut stream, "200 OK", JSON, &status_json(name, host));
+        }
+        ("GET", path) => {
+            let key = path.strip_prefix('/').unwrap_or("");
+            let key = if key.is_empty() { "index.html" } else { key };
+            match files.get(key) {
+                Some((kind, body)) => respond(&mut stream, "200 OK", kind, body),
+                None => respond(&mut stream, "404 Not Found", TEXT, b"not found\n"),
+            }
+        }
+        _ => respond(
+            &mut stream,
+            "405 Method Not Allowed",
+            TEXT,
+            b"GET, or POST /api/call\n",
+        ),
+    }
 }
 
 fn serve(arguments: &[String]) -> Result<(), String> {
@@ -252,11 +378,6 @@ fn serve(arguments: &[String]) -> Result<(), String> {
     } = ServeOptions::parse(arguments)?;
     let controller = SessionController::open(default_session_root())
         .map_err(|error| format!("cannot open the session: {error}"))?;
-    let mut runtime = ProductRuntime::open(default_application_support());
-    #[cfg(target_os = "macos")]
-    if let Ok(product) = runtime.as_mut() {
-        product.stream_editors();
-    }
     let resolved_web_dir = resolve_web_dir(web_dir.as_deref())?;
     let files = Arc::new(load_web_files(&resolved_web_dir)?);
     let listener = TcpListener::bind(bind)
@@ -267,27 +388,24 @@ fn serve(arguments: &[String]) -> Result<(), String> {
     let addr = listener
         .local_addr()
         .map_err(|error| format!("cannot inspect bound address: {error}"))?;
-    println!("Superposition `{name}` serving web UI on http://{addr}/");
-
-    let status_json = Arc::new(
-        serde_json::to_vec(&serde_json::json!({
-            "name": name,
-            "racks": controller.document().model.racks.len(),
-            "dirty": controller.is_dirty(),
-        }))
-        .unwrap_or_else(|_| b"{}".to_vec()),
-    );
 
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&stop))
             .map_err(|error| format!("cannot handle signals: {error}"))?;
     }
+    let host_thread = host::spawn(
+        controller,
+        ProductRuntime::open(default_application_support()),
+    )?;
+    let host = host_thread.handle();
+    let name: Arc<str> = name.into();
+    println!("Superposition `{name}` serving web UI on http://{addr}/");
 
     let active_clients = Arc::new(AtomicUsize::new(0));
-    while !stop.load(Ordering::Relaxed) {
-        if let Ok(product) = runtime.as_mut() {
-            product.poll();
+    let result = loop {
+        if stop.load(Ordering::Relaxed) {
+            break Ok(());
         }
         match listener.accept() {
             Ok((stream, _)) => {
@@ -297,12 +415,13 @@ fn serve(arguments: &[String]) -> Result<(), String> {
                     continue;
                 }
                 let files = Arc::clone(&files);
-                let status_json = Arc::clone(&status_json);
+                let name = Arc::clone(&name);
+                let host = host.clone();
                 let active = Arc::clone(&active_clients);
                 let spawn_result = std::thread::Builder::new()
                     .name("sp-http-client".to_owned())
                     .spawn(move || {
-                        handle_http(stream, &files, &status_json);
+                        handle_http(stream, &files, &name, &host);
                         active.fetch_sub(1, Ordering::Relaxed);
                     });
                 if spawn_result.is_err() {
@@ -312,10 +431,11 @@ fn serve(arguments: &[String]) -> Result<(), String> {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(16));
             }
-            Err(error) => return Err(format!("remote accept failed: {error}")),
+            Err(error) => break Err(format!("remote accept failed: {error}")),
         }
-    }
-    Ok(())
+    };
+    host_thread.shutdown();
+    result
 }
 
 fn is_loopback_host_str(host: &str) -> bool {
@@ -381,6 +501,8 @@ fn connect(arguments: &[String]) -> Result<(), String> {
         .runtime(tauri_runtime_cef::Cef::default())
         .setup(move |app| {
             tauri::WebviewWindowBuilder::new(app, "remote", tauri::WebviewUrl::External(parsed))
+                // The served UI has no IPC here; it calls the host over `POST /api/call`.
+                .initialization_script("window.__SUPERPOSITION_TRANSPORT__ = 'http';")
                 .title(title)
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(960.0, 640.0)
