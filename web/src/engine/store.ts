@@ -11,6 +11,7 @@ class SuperpositionStore {
   private listeners = new Set<Listener>();
   private liveGains = new Map<string, number>();
   private hostSyncState: "standalone" | "hydrating" | "ready" | "error" = "standalone";
+  private editRevision = 0;
 
   constructor() {
     if (typeof window !== "undefined") {
@@ -55,7 +56,13 @@ class SuperpositionStore {
   };
 
   private update(fn: (s: SessionState) => SessionState): void {
-    this.state = fn(this.state);
+    const prev = this.state;
+    const next = fn(prev);
+    if (next === prev) return;
+    if (next.dirty && next.racks !== prev.racks) {
+      this.editRevision++;
+    }
+    this.state = next;
     for (const l of this.listeners) l();
   }
 
@@ -294,6 +301,7 @@ class SuperpositionStore {
   }
 
   addRack(): void {
+    if (this.hostSyncState === "hydrating") return;
     this.update((s) => {
       if (s.racks.length >= SP_LAYOUT.MAX_RACKS) return s;
       const idx = s.racks.length + 1;
@@ -487,14 +495,25 @@ class SuperpositionStore {
             bypassed: sl.bypassed,
           })),
       }));
-      const ipc = this.invokeTauri<void>("save_session", { racks: racksPayload });
+      const saveRev = this.editRevision;
+      const ipc = this.invokeTauri<Array<{ id: string; input_label: string; output_label: string }>>(
+        "save_session",
+        { racks: racksPayload }
+      );
       if (ipc) {
         this.update((s) => ({ ...s, statusMessage: `Saving ${s.sessionName}…` }));
         void ipc
-          .then(() => {
+          .then((assignedRoutes) => {
+            const routeMap = new Map(assignedRoutes.map((entry) => [entry.id, entry]));
             this.update((s) => ({
               ...s,
-              dirty: false,
+              dirty: this.editRevision !== saveRev ? s.dirty : false,
+              racks: s.racks.map((r) => {
+                const assigned = routeMap.get(r.id);
+                return assigned
+                  ? { ...r, inputLabel: assigned.input_label, outputLabel: assigned.output_label }
+                  : r;
+              }),
               statusMessage: `Saved ${s.sessionName}`,
             }));
           })

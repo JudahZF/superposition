@@ -370,11 +370,18 @@ fn session_summary(state: tauri::State<'_, DesktopState>) -> Result<SessionSumma
     })
 }
 
+#[derive(Serialize)]
+struct RackRouteLabelDto {
+    id: String,
+    input_label: String,
+    output_label: String,
+}
+
 #[tauri::command]
 fn save_session(
     state: tauri::State<'_, DesktopState>,
     racks: Vec<RackSaveDto>,
-) -> Result<(), String> {
+) -> Result<Vec<RackRouteLabelDto>, String> {
     let catalog = {
         let runtime = state
             .runtime
@@ -398,7 +405,20 @@ fn save_session(
         controller.document_mut().model = previous_model;
         return Err(format!("cannot save session: {error}"));
     }
-    Ok(())
+    let model = &controller.document().model;
+    let route_labels = model
+        .racks
+        .iter()
+        .map(|rack| {
+            let (input_label, output_label) = format_rack_route_labels(model, rack);
+            RackRouteLabelDto {
+                id: rack.id.0.clone(),
+                input_label,
+                output_label,
+            }
+        })
+        .collect();
+    Ok(route_labels)
 }
 
 #[tauri::command]
@@ -443,7 +463,7 @@ pub(crate) fn run(
         runtime,
         recovery_offered,
     };
-    let result = tauri::Builder::default()
+    let app = tauri::Builder::default()
         .runtime(tauri_runtime_cef::Cef::default())
         .manage(state)
         .setup(|app| {
@@ -464,12 +484,19 @@ pub(crate) fn run(
             save_session,
             scan_plugins,
         ])
-        .run(tauri_context())
-        .map_err(|error| error.to_string());
+        .build(tauri_context())
+        .map_err(|error| error.to_string())?;
+
+    let exit_stop = Arc::clone(&stop);
+    app.run(move |_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            exit_stop.store(true, Ordering::Relaxed);
+        }
+    });
 
     stop.store(true, Ordering::Relaxed);
     let _ = poller.join();
-    result
+    Ok(())
 }
 
 #[cfg(test)]

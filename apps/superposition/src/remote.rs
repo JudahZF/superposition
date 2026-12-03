@@ -299,12 +299,15 @@ fn serve(arguments: &[String]) -> Result<(), String> {
                 let files = Arc::clone(&files);
                 let status_json = Arc::clone(&status_json);
                 let active = Arc::clone(&active_clients);
-                let _ = std::thread::Builder::new()
+                let spawn_result = std::thread::Builder::new()
                     .name("sp-http-client".to_owned())
                     .spawn(move || {
                         handle_http(stream, &files, &status_json);
                         active.fetch_sub(1, Ordering::Relaxed);
                     });
+                if spawn_result.is_err() {
+                    active_clients.fetch_sub(1, Ordering::Relaxed);
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(16));
