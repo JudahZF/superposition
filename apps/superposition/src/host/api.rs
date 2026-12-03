@@ -355,6 +355,8 @@ struct Meters {
     cpu_load: Option<f32>,
     deadline_misses: Option<u64>,
     racks: Vec<RackMeter>,
+    /// Moves when streamed windows open, change, close, or draw; refetch `window.list` then.
+    windows_version: u64,
 }
 
 /// Peaks and clipping since the previous `meters` call, left then right.
@@ -596,8 +598,15 @@ fn reply(value: impl Serialize) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|error| format!("cannot encode result: {error}"))
 }
 
-/// Methods that only read, so they never move the revision.
-const READS: [&str; 3] = ["snapshot", "meters", "scene.parameters"];
+/// Methods that never move the revision: reads, and input to streamed windows (whose changes
+/// show in `windowsVersion` instead).
+const READS: [&str; 5] = [
+    "snapshot",
+    "meters",
+    "scene.parameters",
+    "window.list",
+    "window.input",
+];
 
 impl Host {
     /// Runs one API method. Every method other than a read bumps the revision, whether it
@@ -819,6 +828,9 @@ impl Host {
                 self.set_status("Windows program started. Rescan plug-ins when it finishes.");
                 Ok(Value::Null)
             }
+            "window.list" => reply(self.list_windows()),
+            "window.input" => done(self.window_input(params(args)?)),
+            "window.close" => done(self.close_window(params(args)?)),
             #[cfg(target_os = "linux")]
             "tunnel.start" => done(self.start_tunnel(params(args)?)),
             #[cfg(target_os = "linux")]
@@ -1297,6 +1309,10 @@ impl Host {
             cpu_load: self.callback_load,
             deadline_misses: self.deadline_misses(),
             racks,
+            windows_version: self
+                .windows
+                .as_ref()
+                .map_or(0, super::WindowStream::version),
         }
     }
 }

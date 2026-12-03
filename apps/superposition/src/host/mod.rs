@@ -16,6 +16,9 @@ mod scenes;
 mod tests;
 #[cfg(target_os = "linux")]
 mod tunnel;
+mod windows;
+
+pub(crate) use windows::{FrameResponse, WindowStream};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -95,6 +98,8 @@ pub(crate) struct Host {
     midi_learn_target: Option<MidiMappingTarget>,
     #[cfg(target_os = "linux")]
     tunnel: tunnel::TunnelSettings,
+    /// Linux: the private display's streamed windows; `None` without an editor display.
+    windows: Option<WindowStream>,
 }
 
 impl Host {
@@ -166,6 +171,7 @@ impl Host {
             midi_learn_target: None,
             #[cfg(target_os = "linux")]
             tunnel: tunnel::TunnelSettings::load(),
+            windows: None,
             controller,
             product,
         };
@@ -638,6 +644,7 @@ impl HostHandle {
 pub(crate) struct HostThread {
     handle: HostHandle,
     thread: JoinHandle<()>,
+    windows: Option<WindowStream>,
 }
 
 impl HostThread {
@@ -645,7 +652,15 @@ impl HostThread {
         self.handle.clone()
     }
 
+    /// The streamed windows, for transports that serve their frames.
+    pub(crate) fn windows(&self) -> Option<WindowStream> {
+        self.windows.clone()
+    }
+
     pub(crate) fn shutdown(self) {
+        if let Some(windows) = &self.windows {
+            windows.stop();
+        }
         let _ = self.handle.requests.send(Request::Shutdown);
         let _ = self.thread.join();
     }
@@ -657,14 +672,29 @@ pub(crate) fn spawn(
     controller: SessionController,
     product: Result<ProductRuntime, String>,
 ) -> Result<HostThread, String> {
+    #[cfg(target_os = "linux")]
+    let windows = product
+        .as_ref()
+        .ok()
+        .and_then(ProductRuntime::window_stream_socket)
+        .map(WindowStream::connect)
+        .transpose()?;
+    #[cfg(not(target_os = "linux"))]
+    let windows = None;
     let (requests, receiver) = mpsc::channel();
+    let host_windows = windows.clone();
     let thread = std::thread::Builder::new()
         .name("sp-host".to_owned())
-        .spawn(move || run(Host::new(controller, product), &receiver))
+        .spawn(move || {
+            let mut host = Host::new(controller, product);
+            host.windows = host_windows;
+            run(host, &receiver);
+        })
         .map_err(|error| format!("cannot start the host thread: {error}"))?;
     Ok(HostThread {
         handle: HostHandle { requests },
         thread,
+        windows,
     })
 }
 
