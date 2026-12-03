@@ -1,13 +1,16 @@
 /**
- * Zero-React-re-render Meter & Callback Load Bus for Superposition.
+ * Zero-React-re-render Meter & Telemetry Bus for Superposition.
  * - Pre-allocated Float32Arrays for rack In L/R & Out L/R meters + 12-bar callback load history.
- * - Single global rAF loop with idle gating and visibilitychange pause/resume.
- * - CallbackLoadBars dirty version counter so it only redraws when data changes (~4 Hz).
+ * - Driven strictly by real `meters` payloads from the host (no synthetic/simulated meters).
+ * - Single global rAF loop for meter ballistics with idle gating and visibilitychange pause/resume.
  */
+import type { Meters } from "@/engine/hostApi";
 
 const MAX_RACKS = 64;
 const PEAK_HOLD_MS = 1500;
 const FALL_DB_PER_SEC = 20;
+const FLOOR_DB = -72;
+const CALLBACK_SAMPLE_INTERVAL_MS = 250;
 
 export interface RackMeterSample {
   inLDb: number;
@@ -16,36 +19,57 @@ export interface RackMeterSample {
   outRDb: number;
   holdLDb: number;
   holdRDb: number;
+  inputClipped: boolean;
+  outputClipped: boolean;
+}
+
+export interface LiveTelemetry {
+  online: boolean;
+  cpuLoad: number | null;
+  deadlineMisses: number | null;
 }
 
 type DrawFn = (nowMs: number) => void;
+type TelemetryFn = (telemetry: LiveTelemetry) => void;
+
+export function linearPeakToDb(peak: number, clipped = false): number {
+  if (clipped) return 0;
+  if (!Number.isFinite(peak) || peak <= 1e-4) return FLOOR_DB;
+  return Math.max(FLOOR_DB, Math.min(6, 20 * Math.log10(peak)));
+}
 
 class SpMeterBus {
   private slots = new Map<string, number>();
   private count = 0;
 
-  private inLTarget = new Float32Array(MAX_RACKS).fill(-72);
-  private inRTarget = new Float32Array(MAX_RACKS).fill(-72);
-  private lTarget = new Float32Array(MAX_RACKS).fill(-72);
-  private rTarget = new Float32Array(MAX_RACKS).fill(-72);
-  private inLDisp = new Float32Array(MAX_RACKS).fill(-72);
-  private inRDisp = new Float32Array(MAX_RACKS).fill(-72);
-  private lDisp = new Float32Array(MAX_RACKS).fill(-72);
-  private rDisp = new Float32Array(MAX_RACKS).fill(-72);
-  private lHold = new Float32Array(MAX_RACKS).fill(-72);
-  private rHold = new Float32Array(MAX_RACKS).fill(-72);
+  private inLTarget = new Float32Array(MAX_RACKS).fill(FLOOR_DB);
+  private inRTarget = new Float32Array(MAX_RACKS).fill(FLOOR_DB);
+  private lTarget = new Float32Array(MAX_RACKS).fill(FLOOR_DB);
+  private rTarget = new Float32Array(MAX_RACKS).fill(FLOOR_DB);
+  private inLDisp = new Float32Array(MAX_RACKS).fill(FLOOR_DB);
+  private inRDisp = new Float32Array(MAX_RACKS).fill(FLOOR_DB);
+  private lDisp = new Float32Array(MAX_RACKS).fill(FLOOR_DB);
+  private rDisp = new Float32Array(MAX_RACKS).fill(FLOOR_DB);
+  private lHold = new Float32Array(MAX_RACKS).fill(FLOOR_DB);
+  private rHold = new Float32Array(MAX_RACKS).fill(FLOOR_DB);
   private lHoldUntil = new Float64Array(MAX_RACKS);
   private rHoldUntil = new Float64Array(MAX_RACKS);
+  private inClipUntil = new Float64Array(MAX_RACKS);
+  private outClipUntil = new Float64Array(MAX_RACKS);
 
   /** 12 recent callback-load percentages (contract ui-design.md §7). */
-  readonly callbackLoadBars = new Float32Array([14, 16, 15, 18, 22, 17, 15, 19, 24, 18, 16, 17]);
-  callbackVersion = 1;
+  readonly callbackLoadBars = new Float32Array(12);
+  callbackVersion = 0;
+
+  private telemetry: LiveTelemetry = { online: false, cpuLoad: null, deadlineMisses: null };
+  private telemetryListeners = new Set<TelemetryFn>();
+  private lastCallbackBarMs = 0;
+  private wasOnline = false;
 
   private listeners = new Set<DrawFn>();
   private rafId: number | null = null;
   private lastMs = 0;
   private dirty = false;
-  private demoTimer: number | null = null;
 
   constructor() {
     if (typeof document !== "undefined") {
@@ -70,7 +94,15 @@ class SpMeterBus {
     return s;
   }
 
-  push(rackId: string, inLDb: number, inRDb: number, outLDb: number, outRDb: number): void {
+  push(
+    rackId: string,
+    inLDb: number,
+    inRDb: number,
+    outLDb: number,
+    outRDb: number,
+    inputClipped = false,
+    outputClipped = false
+  ): void {
     const s = this.slotOf(rackId);
     const now = performance.now();
     this.inLTarget[s] = inLDb;
@@ -85,6 +117,96 @@ class SpMeterBus {
       this.rHold[s] = outRDb;
       this.rHoldUntil[s] = now + PEAK_HOLD_MS;
     }
+    if (inputClipped) this.inClipUntil[s] = now + PEAK_HOLD_MS;
+    if (outputClipped) this.outClipUntil[s] = now + PEAK_HOLD_MS;
+    this.dirty = true;
+    this.ensureLoop();
+  }
+
+  /** Ingests a real host `meters` response without touching React state. */
+  pushHostMeters(meters: Meters): void {
+    const now = performance.now();
+    if (meters.online) {
+      this.wasOnline = true;
+      for (const rack of meters.racks) {
+        this.push(
+          rack.rackId,
+          linearPeakToDb(rack.input[0], rack.inputClipped),
+          linearPeakToDb(rack.input[1], rack.inputClipped),
+          linearPeakToDb(rack.output[0], rack.outputClipped),
+          linearPeakToDb(rack.output[1], rack.outputClipped),
+          rack.inputClipped,
+          rack.outputClipped
+        );
+      }
+      if (meters.cpuLoad !== null && now - this.lastCallbackBarMs >= CALLBACK_SAMPLE_INTERVAL_MS) {
+        this.lastCallbackBarMs = now;
+        const pct = Math.max(0, Math.min(100, meters.cpuLoad * 100));
+        for (let b = 0; b < 11; b++) this.callbackLoadBars[b] = this.callbackLoadBars[b + 1];
+        this.callbackLoadBars[11] = pct;
+        this.callbackVersion++;
+        this.dirty = true;
+        this.ensureLoop();
+      }
+    } else if (this.wasOnline) {
+      this.wasOnline = false;
+      for (const rackId of this.slots.keys()) {
+        this.push(rackId, FLOOR_DB, FLOOR_DB, FLOOR_DB, FLOOR_DB, false, false);
+      }
+      this.callbackLoadBars.fill(0);
+      this.callbackVersion++;
+      this.dirty = true;
+      this.ensureLoop();
+    }
+
+    const prev = this.telemetry;
+    const prevPct = prev.cpuLoad === null ? null : Math.round(prev.cpuLoad * 100);
+    const nextPct = meters.cpuLoad === null ? null : Math.round(meters.cpuLoad * 100);
+    if (
+      prev.online !== meters.online ||
+      prevPct !== nextPct ||
+      prev.deadlineMisses !== meters.deadlineMisses
+    ) {
+      this.telemetry = {
+        online: meters.online,
+        cpuLoad: meters.cpuLoad,
+        deadlineMisses: meters.deadlineMisses,
+      };
+      for (const fn of this.telemetryListeners) fn(this.telemetry);
+    }
+  }
+
+  getTelemetry(): LiveTelemetry {
+    return this.telemetry;
+  }
+
+  subscribeTelemetry(fn: TelemetryFn): () => void {
+    this.telemetryListeners.add(fn);
+    return () => this.telemetryListeners.delete(fn);
+  }
+
+  reset(): void {
+    this.slots.clear();
+    this.count = 0;
+    this.inLTarget.fill(FLOOR_DB);
+    this.inRTarget.fill(FLOOR_DB);
+    this.lTarget.fill(FLOOR_DB);
+    this.rTarget.fill(FLOOR_DB);
+    this.inLDisp.fill(FLOOR_DB);
+    this.inRDisp.fill(FLOOR_DB);
+    this.lDisp.fill(FLOOR_DB);
+    this.rDisp.fill(FLOOR_DB);
+    this.lHold.fill(FLOOR_DB);
+    this.rHold.fill(FLOOR_DB);
+    this.lHoldUntil.fill(0);
+    this.rHoldUntil.fill(0);
+    this.inClipUntil.fill(0);
+    this.outClipUntil.fill(0);
+    this.callbackLoadBars.fill(0);
+    this.callbackVersion++;
+    this.wasOnline = false;
+    this.telemetry = { online: false, cpuLoad: null, deadlineMisses: null };
+    for (const fn of this.telemetryListeners) fn(this.telemetry);
     this.dirty = true;
     this.ensureLoop();
   }
@@ -92,20 +214,25 @@ class SpMeterBus {
   read(rackId: string, out: RackMeterSample): RackMeterSample {
     const s = this.slots.get(rackId);
     if (s === undefined) {
-      out.inLDb = -72;
-      out.inRDb = -72;
-      out.outLDb = -72;
-      out.outRDb = -72;
-      out.holdLDb = -72;
-      out.holdRDb = -72;
+      out.inLDb = FLOOR_DB;
+      out.inRDb = FLOOR_DB;
+      out.outLDb = FLOOR_DB;
+      out.outRDb = FLOOR_DB;
+      out.holdLDb = FLOOR_DB;
+      out.holdRDb = FLOOR_DB;
+      out.inputClipped = false;
+      out.outputClipped = false;
       return out;
     }
+    const now = performance.now();
     out.inLDb = this.inLDisp[s];
     out.inRDb = this.inRDisp[s];
     out.outLDb = this.lDisp[s];
     out.outRDb = this.rDisp[s];
     out.holdLDb = this.lHold[s];
     out.holdRDb = this.rHold[s];
+    out.inputClipped = now < this.inClipUntil[s];
+    out.outputClipped = now < this.outClipUntil[s];
     return out;
   }
 
@@ -120,57 +247,6 @@ class SpMeterBus {
         this.rafId = null;
       }
     };
-  }
-
-  startDemo(
-    getRackIds: () => string[],
-    getRackState: (id: string) => { muted: boolean; gainDb: number; online: boolean }
-  ): void {
-    if (this.demoTimer !== null) return;
-    let phase = 0;
-    let loadTick = 0;
-    let silencePushed = false;
-    const step = () => {
-      if (typeof document !== "undefined" && document.hidden) return;
-      phase += 0.16;
-      loadTick++;
-      const rackIds = getRackIds();
-      let anyOnline = false;
-      for (let i = 0; i < rackIds.length; i++) {
-        const id = rackIds[i];
-        const st = getRackState(id);
-        if (!st.online) continue;
-        anyOnline = true;
-        silencePushed = false;
-        const rawInL = -16 + Math.sin(phase * 1.3 + i * 0.9) * 9 + Math.cos(phase * 2.7 + i) * 3.5;
-        const rawInR = rawInL + Math.sin(phase * 1.9 + i) * 1.2;
-        if (st.muted || !Number.isFinite(st.gainDb)) {
-          this.push(id, rawInL, rawInR, -72, -72);
-        } else {
-          const outL = Math.min(-0.6, rawInL + st.gainDb * 0.5);
-          const outR = Math.min(-0.8, outL + Math.sin(phase * 2.1 + i) * 1.4);
-          this.push(id, rawInL, rawInR, outL, outR);
-        }
-      }
-      if (!anyOnline && !silencePushed) {
-        // Push silence once when engine goes offline so ballistics decay cleanly and the rAF loop idles
-        silencePushed = true;
-        for (let i = 0; i < rackIds.length; i++) {
-          this.push(rackIds[i], -72, -72, -72, -72);
-        }
-      }
-      if (anyOnline && loadTick % 8 === 0) {
-        for (let b = 0; b < 11; b++) this.callbackLoadBars[b] = this.callbackLoadBars[b + 1];
-        this.callbackLoadBars[11] = Math.max(
-          8,
-          Math.min(96, 17 + Math.sin(phase * 0.6) * 8 + (loadTick % 32 === 0 ? 18 : 0))
-        );
-        this.callbackVersion++;
-        this.dirty = true;
-      }
-    };
-    step();
-    this.demoTimer = window.setInterval(step, 33);
   }
 
   private ensureLoop(): void {
@@ -206,13 +282,15 @@ class SpMeterBus {
         if (now > this.lHoldUntil[i]) {
           this.lHold[i] = Math.max(this.lDisp[i], this.lHold[i] - fall * 0.7);
         }
-        // Keep loop alive while peak hold is waiting to expire OR decaying
         anyMoving = true;
       }
       if (this.rHold[i] > this.rDisp[i] + 0.05) {
         if (now > this.rHoldUntil[i]) {
           this.rHold[i] = Math.max(this.rDisp[i], this.rHold[i] - fall * 0.7);
         }
+        anyMoving = true;
+      }
+      if (now < this.inClipUntil[i] || now < this.outClipUntil[i]) {
         anyMoving = true;
       }
     }
