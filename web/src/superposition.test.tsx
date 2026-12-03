@@ -477,6 +477,7 @@ describe("Host-backed store and overlays", () => {
     fireEvent.change(screen.getByLabelText("Scene name"), { target: { value: "Chorus" } });
     fireEvent.change(screen.getByLabelText("Scene fade ms"), { target: { value: "500" } });
     fireEvent.click(screen.getByRole("checkbox", { name: /Ratio/ }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /Kick/ }));
     fireEvent.click(screen.getByRole("button", { name: "Apply" }));
 
     await waitFor(() => {
@@ -487,6 +488,7 @@ describe("Host-backed store and overlays", () => {
       sceneId: "scene-1",
       name: "Chorus",
       transitionMs: 500,
+      rackIds: ["rack-1"],
       parameters: [
         { rackId: "rack-1", slotId: "slot-1", parameterId: "0", transition: "ramp" },
         { rackId: "rack-1", slotId: "slot-1", parameterId: "1", transition: "step" },
