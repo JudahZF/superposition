@@ -14,7 +14,8 @@ use std::{
     time::Duration,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sp_model::{EndpointId, GainDb, Rack, RackId, RackTopology, SourceId};
 use sp_session::SessionController;
 
 use crate::ProductRuntime;
@@ -35,13 +36,48 @@ struct RackSummaryDto {
     slot_count: usize,
 }
 
+#[derive(Deserialize)]
+struct RackSaveDto {
+    id: String,
+    name: String,
+    gain_db: f32,
+    muted: bool,
+    bypassed: bool,
+}
+
+#[derive(Serialize)]
+struct CatalogPluginDto {
+    id: String,
+    name: String,
+    vendor: String,
+    platform: &'static str,
+    sidechain_capable: bool,
+}
+
 #[derive(Serialize)]
 struct SessionSummaryDto {
     dirty: bool,
     recovery_offered: bool,
     racks: Vec<RackSummaryDto>,
-    catalog_count: usize,
+    catalog: Vec<CatalogPluginDto>,
     diagnostics: Vec<String>,
+}
+
+fn build_catalog_dtos(rt: &ProductRuntime) -> Vec<CatalogPluginDto> {
+    rt.catalog_plugins()
+        .into_iter()
+        .map(|plugin| CatalogPluginDto {
+            id: plugin.descriptor.identity.unique_id,
+            name: plugin.descriptor.identity.name,
+            vendor: plugin.descriptor.identity.vendor,
+            platform: if plugin.windows {
+                "Windows (Wine)"
+            } else {
+                "Native"
+            },
+            sidechain_capable: plugin.sidechain_capable,
+        })
+        .collect()
 }
 
 #[tauri::command]
@@ -68,32 +104,65 @@ fn session_summary(state: tauri::State<'_, DesktopState>) -> Result<SessionSumma
             slot_count: rack.slots.len(),
         })
         .collect();
-    let (catalog_count, diagnostics) = match &*runtime {
-        Ok(rt) => (rt.catalog_count(), rt.diagnostics().to_vec()),
-        Err(error) => (0, vec![error.clone()]),
+    let (catalog, diagnostics) = match &*runtime {
+        Ok(rt) => (build_catalog_dtos(rt), rt.diagnostics().to_vec()),
+        Err(error) => (Vec::new(), vec![error.clone()]),
     };
     Ok(SessionSummaryDto {
         dirty: controller.is_dirty(),
         recovery_offered: state.recovery_offered,
         racks,
-        catalog_count,
+        catalog,
         diagnostics,
     })
 }
 
 #[tauri::command]
-fn save_session(state: tauri::State<'_, DesktopState>) -> Result<(), String> {
+fn save_session(
+    state: tauri::State<'_, DesktopState>,
+    racks: Vec<RackSaveDto>,
+) -> Result<(), String> {
     let mut controller = state
         .controller
         .lock()
         .map_err(|_| "session controller lock poisoned".to_owned())?;
+    {
+        let model = &mut controller.document_mut().model;
+        for dto in racks {
+            let clamped_db = if dto.gain_db.is_finite() {
+                dto.gain_db.clamp(-120.0, 24.0)
+            } else {
+                -120.0
+            };
+            let gain_db = GainDb::new(clamped_db)
+                .map_err(|error| format!("invalid gain for rack `{}`: {error}", dto.id))?;
+            if let Some(existing) = model.racks.iter_mut().find(|r| r.id.0 == dto.id) {
+                existing.name = dto.name;
+                existing.gain_db = gain_db;
+                existing.muted = dto.muted;
+                existing.bypassed = dto.bypassed;
+            } else {
+                model.racks.push(Rack {
+                    id: RackId(dto.id),
+                    name: dto.name,
+                    source_id: SourceId("in-1-2".to_owned()),
+                    endpoint_id: EndpointId("out-1-2".to_owned()),
+                    topology: RackTopology::default(),
+                    gain_db,
+                    muted: dto.muted,
+                    bypassed: dto.bypassed,
+                    slots: Vec::new(),
+                });
+            }
+        }
+    }
     controller
         .save()
         .map_err(|error| format!("cannot save session: {error}"))
 }
 
 #[tauri::command]
-fn scan_plugins(state: tauri::State<'_, DesktopState>) -> Result<usize, String> {
+fn scan_plugins(state: tauri::State<'_, DesktopState>) -> Result<Vec<CatalogPluginDto>, String> {
     let mut runtime = state
         .runtime
         .lock()
@@ -102,7 +171,7 @@ fn scan_plugins(state: tauri::State<'_, DesktopState>) -> Result<usize, String> 
         .as_mut()
         .map_err(|error| format!("plug-in runtime unavailable: {error}"))?;
     rt.scan_standard_locations(false)?;
-    Ok(rt.catalog_count())
+    Ok(build_catalog_dtos(rt))
 }
 
 /// Launches the Tauri 3 + Chromium (CEF) desktop window for Superposition.

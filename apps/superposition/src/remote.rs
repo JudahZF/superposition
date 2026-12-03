@@ -316,10 +316,7 @@ fn serve(arguments: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn is_loopback_host(url: &tauri::Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
+fn is_loopback_host_str(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
@@ -329,16 +326,37 @@ fn is_loopback_host(url: &tauri::Url) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn connect(arguments: &[String]) -> Result<(), String> {
-    let target = arguments
-        .first()
-        .ok_or("--connect needs HOST or HOST:PORT")?;
+fn is_loopback_host(url: &tauri::Url) -> bool {
+    url.host_str().is_some_and(is_loopback_host_str)
+}
+
+fn parse_connect_url(target: &str) -> Result<tauri::Url, String> {
     let url = if target.starts_with("http://") || target.starts_with("https://") {
-        target.clone()
-    } else if target.contains(':') && !target.ends_with(']') {
-        format!("https://{target}/")
+        target.to_owned()
     } else {
-        format!("https://{target}:{DEFAULT_PORT}/")
+        let (host_part, has_port) = if let Some(rest) = target.strip_prefix('[') {
+            match rest.split_once(']') {
+                Some((ip, after)) => (ip, after.starts_with(':')),
+                None => (target, false),
+            }
+        } else if target.matches(':').count() == 1 {
+            let (host, _) = target.split_once(':').unwrap_or((target, ""));
+            (host, true)
+        } else {
+            (target, false)
+        };
+        let scheme = if is_loopback_host_str(host_part) {
+            "http"
+        } else {
+            "https"
+        };
+        if has_port {
+            format!("{scheme}://{target}/")
+        } else if host_part.contains(':') && !target.starts_with('[') {
+            format!("{scheme}://[{target}]:{DEFAULT_PORT}/")
+        } else {
+            format!("{scheme}://{target}:{DEFAULT_PORT}/")
+        }
     };
     let parsed: tauri::Url = url
         .parse()
@@ -348,6 +366,14 @@ fn connect(arguments: &[String]) -> Result<(), String> {
             "refusing plaintext http:// connection to non-loopback host `{parsed}`; use https:// or tunnel via localhost"
         ));
     }
+    Ok(parsed)
+}
+
+fn connect(arguments: &[String]) -> Result<(), String> {
+    let target = arguments
+        .first()
+        .ok_or("--connect needs HOST or HOST:PORT")?;
+    let parsed = parse_connect_url(target)?;
     let title = format!("Superposition — {target}");
     tauri::Builder::default()
         .runtime(tauri_runtime_cef::Cef::default())
@@ -370,4 +396,37 @@ fn connect(arguments: &[String]) -> Result<(), String> {
         })
         .run(tauri::generate_context!())
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_PORT, ServeOptions, parse_connect_url};
+
+    #[test]
+    fn serve_defaults_to_loopback_and_rejects_public_bind_and_pair() {
+        let opts = ServeOptions::parse(&[]).expect("default options should parse");
+        assert!(opts.bind.ip().is_loopback());
+        assert_eq!(opts.bind.port(), DEFAULT_PORT);
+
+        let public = ServeOptions::parse(&["--bind".to_owned(), "0.0.0.0:48220".to_owned()]);
+        assert!(public.is_err());
+
+        let pair = ServeOptions::parse(&["--pair".to_owned()]);
+        assert!(pair.is_err());
+    }
+
+    #[test]
+    fn connect_uses_http_for_loopback_and_https_for_remote_hosts() {
+        let local = parse_connect_url("127.0.0.1").expect("loopback ip should parse");
+        assert_eq!(local.as_str(), "http://127.0.0.1:48220/");
+
+        let localhost = parse_connect_url("localhost:5000").expect("localhost port should parse");
+        assert_eq!(localhost.as_str(), "http://localhost:5000/");
+
+        let remote = parse_connect_url("studio.example.com").expect("remote host should parse");
+        assert_eq!(remote.as_str(), "https://studio.example.com:48220/");
+
+        let plaintext_remote = parse_connect_url("http://studio.example.com:48220/");
+        assert!(plaintext_remote.is_err());
+    }
 }

@@ -24,6 +24,7 @@ class SuperpositionStore {
           };
         }
       );
+      this.hydrateFromHost();
     }
   }
 
@@ -322,8 +323,69 @@ class SuperpositionStore {
     return internals.invoke<T>(command, args);
   }
 
+  private mapHostCatalog(
+    items: Array<{ id: string; name: string; vendor: string; platform: string }>
+  ): CatalogPlugin[] {
+    return items.map((item) => ({
+      id: item.id,
+      name: item.name,
+      vendor: item.vendor,
+      platform: item.platform === "Windows (Wine)" ? "windows" : "native",
+      category: "VST3",
+      accentHue: "#3B82F6",
+    }));
+  }
+
+  private hydrateFromHost(): void {
+    const ipc = this.invokeTauri<{
+      dirty: boolean;
+      racks: Array<{ id: string; name: string; gain_db: number; muted: boolean; bypassed: boolean }>;
+      catalog: Array<{ id: string; name: string; vendor: string; platform: string }>;
+    }>("session_summary");
+    if (!ipc) return;
+    void ipc
+      .then((summary) => {
+        this.update((s) => {
+          const catalog = this.mapHostCatalog(summary.catalog);
+          const racks =
+            summary.racks.length > 0
+              ? summary.racks.map((hr, idx) => ({
+                  id: hr.id,
+                  index: idx + 1,
+                  name: hr.name,
+                  inputLabel: "In 1-2",
+                  outputLabel: "Out 1-2",
+                  routeWarning: false,
+                  gainDb: hr.gain_db <= -60 ? -Infinity : hr.gain_db,
+                  muted: hr.muted,
+                  bypassed: hr.bypassed,
+                  pipelined: false,
+                  slots: [null, null, null, null, null, null, null, null] as SessionState["racks"][number]["slots"],
+                }))
+              : s.racks;
+          return {
+            ...s,
+            dirty: summary.dirty,
+            catalog,
+            racks,
+            selectedRackId: racks[0]?.id ?? s.selectedRackId,
+          };
+        });
+      })
+      .catch(() => {
+        // Keep demo session if host summary fails
+      });
+  }
+
   saveSession(): void {
-    const ipc = this.invokeTauri<void>("save_session");
+    const racksPayload = this.state.racks.map((r) => ({
+      id: r.id,
+      name: r.name,
+      gain_db: Number.isFinite(r.gainDb) ? r.gainDb : -120,
+      muted: r.muted,
+      bypassed: r.bypassed,
+    }));
+    const ipc = this.invokeTauri<void>("save_session", { racks: racksPayload });
     if (ipc) {
       this.update((s) => ({ ...s, statusMessage: `Saving ${s.sessionName}…` }));
       void ipc
@@ -350,14 +412,18 @@ class SuperpositionStore {
   }
 
   rescanPlugins(): void {
-    const ipc = this.invokeTauri<number>("scan_plugins");
+    const ipc = this.invokeTauri<
+      Array<{ id: string; name: string; vendor: string; platform: string; sidechain_capable?: boolean }>
+    >("scan_plugins");
     if (ipc) {
       this.update((s) => ({ ...s, statusMessage: "Scanning VST3 plug-in bundles…" }));
       void ipc
-        .then((count) => {
+        .then((items) => {
+          const catalog = this.mapHostCatalog(items);
           this.update((s) => ({
             ...s,
-            statusMessage: `Scanned plug-ins (${count} in catalog)`,
+            catalog,
+            statusMessage: `Scanned plug-ins (${catalog.length} in catalog)`,
           }));
         })
         .catch((err: unknown) => {
