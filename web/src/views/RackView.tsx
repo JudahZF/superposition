@@ -1,103 +1,113 @@
 import * as React from "react";
-import { ExternalLink, Pin, Plus, X } from "lucide-react";
-import { PluginThumb, RackFader, RackMeter } from "@/components/RackWidgets";
-import { Button, StateDot, Toggle } from "@/components/ui/primitives";
-import { spStore, useSpState } from "@/engine/store";
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  ExternalLink,
+  Pencil,
+  Pin,
+  Plus,
+  RotateCcw,
+  Trash2,
+  X,
+} from "lucide-react";
+import { RackFader, RackMeter } from "@/components/RackWidgets";
+import { Button, StateDot, Toggle, type SlotStateTone } from "@/components/ui/primitives";
+import type { SlotView } from "@/engine/hostApi";
+import { useSpState, useSpStore } from "@/engine/store";
 import { SP_LAYOUT } from "@/lib/tokens";
 import { cn } from "@/lib/utils";
+
+function formatPreviewAge(capturedAtMs: number | null): string {
+  if (capturedAtMs === null) return "None captured";
+  const diffSec = Math.max(0, Math.floor((Date.now() - capturedAtMs) / 1000));
+  if (diffSec < 15) return "Just now";
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} min ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  return `${diffHr}h ago`;
+}
+
+function slotTone(slot: SlotView): SlotStateTone {
+  if (slot.editorOpen && (slot.state === "ready" || slot.state === "bypassed")) {
+    return "editor-open";
+  }
+  return slot.state;
+}
 
 /**
  * 5-Zone Superposition Rack View (contract superposition/docs/ui-design.md §5):
  * Input (92 px) | Chain (260 px) | Editor Stage (flex-1) | Output (116 px) | Hot Plug-ins (176 px)
- * Zero vertical scroll at 1920×1080 and 1512×982!
  */
 export function RackView() {
-  const racks = useSpState((s) => s.racks);
+  const store = useSpStore();
+  const syncState = useSpState((s) => s.syncState);
+  const mode = useSpState((s) => s.mode);
+  const snapshot = useSpState((s) => s.snapshot);
   const selectedRackId = useSpState((s) => s.selectedRackId);
   const selectedSlotIndex = useSpState((s) => s.selectedSlotIndex);
-  const hotPlugins = useSpState((s) => s.hotPlugins);
 
-  const rack = racks.find((r) => r.id === selectedRackId) ?? racks[0];
+  const racks = snapshot?.racks ?? [];
+  const hotPlugins = snapshot?.hotPlugins ?? [];
+  const rack = racks.find((r) => r.id === selectedRackId) ?? racks[0] ?? null;
   const activeSlot = rack?.slots[selectedSlotIndex] ?? null;
-  const loadedCount = rack ? rack.slots.filter(Boolean).length : 0;
+  const loadedCount = rack ? rack.slots.length : 0;
+  const disabled = syncState !== "ready" || mode === "demo";
 
-  const isPinned = rack
-    ? hotPlugins.some((p) => p.rackId === rack.id && p.slotIndex === selectedSlotIndex)
-    : false;
-
-  const editorCanvasRef = React.useRef<HTMLCanvasElement>(null);
+  const [renaming, setRenaming] = React.useState(false);
+  const [nameDraft, setNameDraft] = React.useState("");
 
   React.useEffect(() => {
-    const canvas = editorCanvasRef.current;
-    if (!canvas || !activeSlot) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    setRenaming(false);
+  }, [rack?.id]);
 
-    const w = 820;
-    const h = 440;
-    const scale = Math.max(1, Math.floor(window.devicePixelRatio || 1));
-    canvas.width = w * scale;
-    canvas.height = h * scale;
-    ctx.setTransform(scale, 0, 0, scale, 0, 0);
-
-    // Render crisp shrink-to-fit captured/streamed plug-in UI face
-    ctx.fillStyle = "#0e1015";
-    ctx.fillRect(0, 0, w, h);
-    ctx.strokeStyle = "#232323";
-    ctx.strokeRect(0.5, 0.5, w - 1, h - 1);
-
-    // Header strip inside plug-in UI
-    ctx.fillStyle = "#161920";
-    ctx.fillRect(1, 1, w - 2, 36);
-    ctx.fillStyle = "#F5F5F5";
-    ctx.font = '600 14px "Inter", sans-serif';
-    ctx.fillText(activeSlot.name, 16, 23);
-    ctx.fillStyle = "#818181";
-    ctx.font = '11px "IBM Plex Mono", monospace';
-    ctx.fillText(
-      `${activeSlot.vendor} · ${activeSlot.platform === "windows" ? "Wine VST3" : "Native VST3"} · ${activeSlot.latencySamples} smp`,
-      w - 300,
-      23
+  if (!snapshot) {
+    return (
+      <div className="flex-1 flex items-center justify-center text-[13px] text-ink-dim">
+        {syncState === "error" ? "Host unavailable." : "Loading session from host…"}
+      </div>
     );
+  }
 
-    // Subtle spectral/EQ grid
-    ctx.strokeStyle = "#1f2229";
-    for (let x = 60; x < w; x += 80) {
-      ctx.beginPath();
-      ctx.moveTo(x + 0.5, 48);
-      ctx.lineTo(x + 0.5, h - 40);
-      ctx.stroke();
+  if (!rack) {
+    return (
+      <div
+        data-testid="sp-rack-view"
+        className="flex-1 flex flex-col items-center justify-center gap-3 text-ink-dim"
+      >
+        <span className="text-[13px]">No racks in this session yet.</span>
+        {!disabled && (
+          <Button size="md" variant="primary" onClick={() => void store.addRack()}>
+            + Add rack
+          </Button>
+        )}
+      </div>
+    );
+  }
+
+  const isPinned = activeSlot
+    ? hotPlugins.some((p) => p.rackId === rack.id && p.slotId === activeSlot.id)
+    : false;
+
+  const sampleRateHz = snapshot.engine.sampleRateHz;
+  const latencyMs =
+    rack.latencySamples !== null ? ((rack.latencySamples * 1000) / sampleRateHz).toFixed(2) : null;
+
+  const startRename = () => {
+    setNameDraft(rack.name);
+    setRenaming(true);
+  };
+
+  const commitRename = async () => {
+    const trimmed = nameDraft.trim();
+    if (!trimmed || trimmed === rack.name) {
+      setRenaming(false);
+      return;
     }
-    for (let y = 90; y < h - 40; y += 60) {
-      ctx.beginPath();
-      ctx.moveTo(24, y + 0.5);
-      ctx.lineTo(w - 24, y + 0.5);
-      ctx.stroke();
-    }
-
-    // Plug-in response curve
-    ctx.beginPath();
-    ctx.moveTo(24, h * 0.58);
-    ctx.bezierCurveTo(210, h * 0.65, 340, h * 0.34, 520, h * 0.45);
-    ctx.bezierCurveTo(640, h * 0.52, 720, h * 0.38, w - 24, h * 0.46);
-    ctx.strokeStyle = activeSlot.accentHue;
-    ctx.lineWidth = 2.2;
-    ctx.stroke();
-
-    // Accent control dots
-    for (const [cx, cy] of [
-      [180, h * 0.59],
-      [390, h * 0.41],
-      [620, h * 0.46],
-    ]) {
-      ctx.beginPath();
-      ctx.arc(cx, cy, 7, 0, Math.PI * 2);
-      ctx.fillStyle = activeSlot.accentHue;
-      ctx.fill();
-    }
-  }, [activeSlot]);
-
-  if (!rack) return null;
+    const res = await store.renameRack(rack.id, trimmed);
+    if (res.ok) setRenaming(false);
+  };
 
   return (
     <div data-testid="sp-rack-view" className="flex-1 min-h-0 px-3 pt-2 flex items-stretch gap-2 overflow-hidden">
@@ -109,8 +119,14 @@ export function RackView() {
         <span className="text-[11px] font-semibold text-ink-dim">Input</span>
         <button
           type="button"
-          onClick={() => spStore.setOverlay({ kind: "route", rackId: rack.id })}
-          className="w-full h-6 px-1.5 rounded-[5px] border border-hairline bg-base font-mono text-[11px] text-ink hover:bg-hover-fill cursor-pointer truncate"
+          disabled={disabled}
+          onClick={() => store.setOverlay({ kind: "route", rackId: rack.id })}
+          className={cn(
+            "w-full h-6 px-1.5 rounded-[5px] border font-mono text-[11px] cursor-pointer truncate disabled:opacity-50",
+            !rack.routeFits
+              ? "bg-warn-tint border-warn text-warn"
+              : "bg-base border-hairline text-ink hover:bg-hover-fill"
+          )}
         >
           {rack.inputLabel}
         </button>
@@ -118,13 +134,14 @@ export function RackView() {
           <RackMeter
             rackId={rack.id}
             mode="in-only"
-            mono={!rack.inputLabel.includes("–") && !rack.inputLabel.includes("-")}
+            mono={rack.route.input?.kind === "mono"}
           />
         </div>
         <Toggle
           tone="info"
+          disabled={disabled}
           pressed={rack.bypassed}
-          onPressedChange={() => spStore.toggleRackBypass(rack.id)}
+          onPressedChange={() => void store.toggleRackBypass(rack.id)}
           className="w-full"
         >
           Bypass
@@ -136,23 +153,88 @@ export function RackView() {
         style={{ width: SP_LAYOUT.RACK_CHAIN }}
         className="shrink-0 rounded-[10px] border border-hairline bg-surface p-2 flex flex-col gap-1.5 overflow-hidden"
       >
-        <div className="flex items-center justify-between px-1 shrink-0">
-          <span className="text-[13px] font-semibold text-ink">Chain</span>
-          <span className="font-mono text-[11px] text-ink-dim">{loadedCount} of 8</span>
+        <div className="flex items-center justify-between gap-1 px-1 shrink-0 min-h-[26px]">
+          {renaming ? (
+            <div className="flex items-center gap-1 flex-1 min-w-0">
+              <input
+                aria-label="Rack name"
+                type="text"
+                value={nameDraft}
+                autoFocus
+                onChange={(e) => setNameDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void commitRename();
+                  if (e.key === "Escape") setRenaming(false);
+                }}
+                className="flex-1 min-w-0 h-6 rounded-[4px] border border-accent bg-base px-1.5 text-[12px] text-ink"
+              />
+              <button
+                type="button"
+                aria-label="Save rack name"
+                onClick={() => void commitRename()}
+                className="h-6 w-6 rounded-[4px] bg-accent text-accent-ink flex items-center justify-center cursor-pointer shrink-0"
+              >
+                <Check className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                aria-label="Cancel rename"
+                onClick={() => setRenaming(false)}
+                className="h-6 w-6 rounded-[4px] border border-hairline bg-base text-ink-dim hover:text-ink flex items-center justify-center cursor-pointer shrink-0"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center gap-1 min-w-0">
+                <span className="text-[13px] font-semibold text-ink truncate" title={rack.name}>
+                  {rack.name}
+                </span>
+                {!disabled && (
+                  <button
+                    type="button"
+                    aria-label="Rename rack"
+                    onClick={startRename}
+                    className="h-5 w-5 rounded-[4px] text-ink-dim hover:bg-hover-fill hover:text-ink flex items-center justify-center cursor-pointer shrink-0"
+                  >
+                    <Pencil className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <span className="font-mono text-[11px] text-ink-dim">{loadedCount}/8</span>
+                {!disabled && (
+                  <button
+                    type="button"
+                    aria-label="Remove rack"
+                    title="Remove rack"
+                    onClick={() => void store.removeRack(rack.id)}
+                    className="h-5 w-5 rounded-[4px] text-ink-dim hover:bg-fault-tint hover:text-fault flex items-center justify-center cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            </>
+          )}
         </div>
 
         <div className="flex-1 min-h-0 flex flex-col gap-1">
-          {rack.slots.map((sl, i) => {
+          {Array.from({ length: SP_LAYOUT.SLOT_COUNT }, (_, i) => {
+            const sl = rack.slots[i];
             const isSel = i === selectedSlotIndex;
             if (!sl) {
               return (
                 <button
-                  key={i}
+                  key={`empty-${i}`}
                   type="button"
-                  onClick={() =>
-                    spStore.setOverlay({ kind: "plugin-picker", rackId: rack.id, slotIndex: i })
-                  }
-                  className="flex-1 min-h-0 rounded-[6px] border border-dashed border-hairline hover:border-ink-faint hover:bg-hover-fill px-2 flex items-center gap-1.5 text-[11px] text-ink-dim hover:text-ink cursor-pointer"
+                  disabled={disabled}
+                  onClick={() => {
+                    store.selectSlot(rack.id, i);
+                    store.setOverlay({ kind: "plugin-picker", rackId: rack.id });
+                  }}
+                  className="flex-1 min-h-0 rounded-[6px] border border-dashed border-hairline hover:border-ink-faint hover:bg-hover-fill disabled:opacity-40 px-2 flex items-center gap-1.5 text-[11px] text-ink-dim hover:text-ink cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>Slot {i + 1} · Add plug-in</span>
@@ -160,45 +242,78 @@ export function RackView() {
               );
             }
             return (
-              <button
+              <div
                 key={sl.id}
-                type="button"
-                onClick={() => spStore.openSlot(rack.id, i)}
+                role="button"
+                tabIndex={0}
+                onClick={() => store.selectSlot(rack.id, i)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    store.selectSlot(rack.id, i);
+                  }
+                }}
                 className={cn(
-                  "flex-1 min-h-0 rounded-[6px] border p-1.5 flex items-center gap-2 text-left cursor-pointer",
+                  "group flex-1 min-h-0 rounded-[6px] border px-2 py-1 flex items-center gap-2 text-left cursor-pointer",
                   isSel
                     ? "border-2 border-accent bg-info-tint/25"
                     : "border-hairline bg-base hover:bg-hover-fill"
                 )}
               >
-                <PluginThumb accent={sl.accentHue} name={sl.name} className="w-[64px] h-[34px]" />
+                <span className="font-mono text-[10px] text-ink-dim w-4 text-center shrink-0">
+                  {i + 1}
+                </span>
                 <div className="flex-1 min-w-0 flex flex-col gap-0.5">
                   <div className="flex items-center justify-between gap-1">
                     <span className="text-[12px] font-semibold text-ink truncate">{sl.name}</span>
-                    {sl.sidechain && (
-                      <span className="px-1 rounded-[3px] bg-info-tint border border-info/50 font-mono text-[9px] text-info shrink-0">
-                        SC
+                    <div className="flex items-center gap-1 shrink-0">
+                      {sl.sidechain && (
+                        <span className="px-1 rounded-[3px] bg-info-tint border border-info/50 font-mono text-[9px] text-info">
+                          SC
+                        </span>
+                      )}
+                      <span className="font-mono text-[9px] text-ink-dim">
+                        {sl.platform === "windows" ? "WIN" : sl.platform === "native" ? "NAT" : "—"}
                       </span>
-                    )}
+                    </div>
                   </div>
-                  <StateDot
-                    state={sl.state}
-                    label={
-                      sl.state === "ready" || sl.state === "bypassed" || sl.state === "editor-open"
-                        ? sl.editorOpen
-                          ? "Editor open"
-                          : `${sl.bypassed ? "Bypassed" : "Ready"} · ${sl.previewAge}`
-                        : undefined
-                    }
-                  />
+                  <StateDot state={slotTone(sl)} />
                 </div>
-              </button>
+                {!disabled && loadedCount > 1 && (
+                  <div className="hidden group-hover:flex flex-col gap-0.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={i === 0}
+                      aria-label={`Move ${sl.name} up`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void store.swapSlots(rack.id, i, i - 1);
+                      }}
+                      className="h-3.5 w-4 rounded-[2px] bg-surface border border-hairline flex items-center justify-center text-ink-dim hover:text-ink disabled:opacity-30 cursor-pointer"
+                    >
+                      <ArrowUp className="w-2.5 h-2.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={i === loadedCount - 1}
+                      aria-label={`Move ${sl.name} down`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void store.swapSlots(rack.id, i, i + 1);
+                      }}
+                      className="h-3.5 w-4 rounded-[2px] bg-surface border border-hairline flex items-center justify-center text-ink-dim hover:text-ink disabled:opacity-30 cursor-pointer"
+                    >
+                      <ArrowDown className="w-2.5 h-2.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
             );
           })}
         </div>
       </section>
 
-      {/* 3. Center Editor Stage (flex-1, shrink-to-fit never > 1:1) */}
+      {/* 3. Center Plug-in Stage (flex-1) — real state & native window controls, no fake pictures */}
       <section className="flex-1 min-w-0 rounded-[10px] border border-hairline bg-surface flex flex-col overflow-hidden">
         {activeSlot ? (
           <>
@@ -212,80 +327,159 @@ export function RackView() {
               <div className="flex items-center gap-1.5 shrink-0">
                 <Button
                   size="sm"
+                  disabled={disabled}
                   variant={activeSlot.sidechain ? "info" : "outline"}
                   onClick={() =>
-                    spStore.setOverlay({ kind: "sidechain", rackId: rack.id, slotIndex: selectedSlotIndex })
+                    store.setOverlay({
+                      kind: "sidechain",
+                      rackId: rack.id,
+                      slotId: activeSlot.id,
+                    })
                   }
                 >
-                  {activeSlot.sidechain ? `SC · ${activeSlot.sidechain}` : "Sidechain"}
+                  {activeSlot.sidechainLabel ?? "Sidechain"}
                 </Button>
                 <Toggle
                   tone="info"
+                  disabled={disabled}
                   pressed={activeSlot.bypassed}
-                  onPressedChange={() => spStore.toggleSlotBypass(rack.id, selectedSlotIndex)}
+                  onPressedChange={() => void store.toggleSlotBypass(rack.id, activeSlot.id)}
                 >
                   Bypass
                 </Toggle>
                 <Button
                   size="sm"
+                  disabled={disabled}
                   variant={isPinned ? "primary" : "outline"}
-                  onClick={() => spStore.togglePinSlot(rack.id, selectedSlotIndex)}
+                  onClick={() => void store.togglePinSlot(rack.id, activeSlot.id)}
                 >
                   <Pin className="w-3 h-3" />
                   <span>{isPinned ? "Pinned" : "Pin"}</span>
                 </Button>
                 <Button
                   size="sm"
+                  disabled={disabled}
                   variant="outline"
-                  onClick={() => spStore.toggleSlotPopOut(rack.id, selectedSlotIndex)}
+                  aria-label="Remove plug-in"
+                  onClick={() => void store.removeSlot(rack.id, activeSlot.id)}
                 >
-                  <ExternalLink className="w-3 h-3" />
-                  <span>{activeSlot.editorPoppedOut ? "Dock" : "Pop out"}</span>
+                  <Trash2 className="w-3 h-3" />
                 </Button>
               </div>
             </div>
 
-            <div className="relative flex-1 min-h-0 bg-base p-3 flex items-center justify-center overflow-hidden">
-              <canvas
-                ref={editorCanvasRef}
-                className="pixelated-canvas max-w-full max-h-full w-auto h-auto rounded-[6px] border border-hairline"
-              />
-              {(!activeSlot.editorOpen || activeSlot.editorPoppedOut) && (
-                <div className="absolute inset-0 flex items-center justify-center bg-black/50">
-                  <div className="rounded-[10px] border border-hairline bg-surface px-4 py-3 flex flex-col items-center gap-2.5 shadow-2xl">
-                    <span className="text-[12px] text-ink-dim">
-                      {activeSlot.editorPoppedOut
-                        ? "The editor is open in its own window."
-                        : "The editor is closed."}
+            <div
+              data-testid="sp-editor-stage"
+              className="flex-1 min-h-0 bg-base p-6 flex items-center justify-center overflow-y-auto"
+            >
+              <div className="w-full max-w-[520px] rounded-[10px] border border-hairline bg-surface p-5 flex flex-col gap-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <h2 className="text-[16px] font-semibold text-ink truncate">{activeSlot.name}</h2>
+                    <p className="text-[12px] text-ink-dim truncate">{activeSlot.vendor}</p>
+                  </div>
+                  <div className="flex flex-col items-end gap-1 shrink-0">
+                    <StateDot state={slotTone(activeSlot)} />
+                    <span className="font-mono text-[10px] text-ink-dim">
+                      {activeSlot.editorOpen ? "Editor window open" : "Editor closed"}
                     </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
+                  <div className="p-2.5 rounded-[6px] border border-hairline bg-base">
+                    <div className="text-[10px] text-ink-dim">Platform</div>
+                    <div className="text-ink mt-0.5">
+                      {activeSlot.platform === "windows"
+                        ? "Windows VST3 (Wine)"
+                        : activeSlot.platform === "native"
+                          ? "Native VST3"
+                          : "Not installed"}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-[6px] border border-hairline bg-base">
+                    <div className="text-[10px] text-ink-dim">Rack Latency</div>
+                    <div className="text-ink mt-0.5">
+                      {rack.latencySamples !== null
+                        ? `${rack.latencySamples} smp (${latencyMs} ms)`
+                        : "—"}
+                    </div>
+                    {rack.pipelined && (
+                      <div className="text-[10px] text-warn mt-0.5">Pipelined (+1 block)</div>
+                    )}
+                    {rack.overDryLimit && (
+                      <div className="text-[10px] text-fault mt-0.5">Exceeds dry-delay limit</div>
+                    )}
+                  </div>
+                  <div className="p-2.5 rounded-[6px] border border-hairline bg-base">
+                    <div className="text-[10px] text-ink-dim">Sidechain</div>
+                    <div className="text-ink mt-0.5">
+                      {activeSlot.sidechainLabel ??
+                        (activeSlot.sidechainCapable ? "None" : "Not supported")}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-[6px] border border-hairline bg-base">
+                    <div className="text-[10px] text-ink-dim">Last Preview Capture</div>
+                    <div className="text-ink mt-0.5">
+                      {formatPreviewAge(activeSlot.previewCapturedAtMs)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-hairline">
+                  <span className="text-[11px] text-ink-dim">
+                    Plug-in editors open as native windows on the host.
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {rack.restartFailed && !disabled && (
+                      <Button
+                        size="md"
+                        variant="warn"
+                        onClick={() => void store.retryRackRestart(rack.id)}
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Retry restart</span>
+                      </Button>
+                    )}
+                    {rack.state === "not-loaded" && loadedCount > 0 && !disabled && (
+                      <Button
+                        size="md"
+                        variant="outline"
+                        onClick={() => void store.loadRack(rack.id)}
+                      >
+                        Load rack
+                      </Button>
+                    )}
                     <Button
                       size="md"
-                      variant="primary"
+                      variant={activeSlot.editorOpen ? "outline" : "primary"}
+                      disabled={disabled || activeSlot.state === "missing"}
                       onClick={() =>
-                        activeSlot.editorPoppedOut
-                          ? spStore.toggleSlotPopOut(rack.id, selectedSlotIndex)
-                          : spStore.toggleSlotEditor(rack.id, selectedSlotIndex)
+                        void (activeSlot.editorOpen
+                          ? store.closeEditor(rack.id, activeSlot.id)
+                          : store.openEditor(rack.id, activeSlot.id))
                       }
                     >
-                      {activeSlot.editorPoppedOut ? "Dock here" : "Open editor ↩"}
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>{activeSlot.editorOpen ? "Close Editor" : "Open Editor"}</span>
                     </Button>
                   </div>
                 </div>
-              )}
+              </div>
             </div>
           </>
         ) : (
           <div className="flex-1 flex flex-col items-center justify-center gap-3 text-ink-dim">
-            <span className="text-[13px]">Select a plug-in slot or add one to this rack.</span>
-            <Button
-              size="md"
-              variant="primary"
-              onClick={() =>
-                spStore.setOverlay({ kind: "plugin-picker", rackId: rack.id, slotIndex: selectedSlotIndex })
-              }
-            >
-              Add plug-in
-            </Button>
+            <span className="text-[13px]">Select a plug-in slot or add one to {rack.name}.</span>
+            {!disabled && (
+              <Button
+                size="md"
+                variant="primary"
+                onClick={() => store.setOverlay({ kind: "plugin-picker", rackId: rack.id })}
+              >
+                Add plug-in
+              </Button>
+            )}
           </div>
         )}
       </section>
@@ -298,8 +492,14 @@ export function RackView() {
         <span className="text-[11px] font-semibold text-ink-dim">Output</span>
         <button
           type="button"
-          onClick={() => spStore.setOverlay({ kind: "route", rackId: rack.id })}
-          className="w-full h-6 px-1.5 rounded-[5px] border border-hairline bg-base font-mono text-[11px] text-ink hover:bg-hover-fill cursor-pointer truncate"
+          disabled={disabled}
+          onClick={() => store.setOverlay({ kind: "route", rackId: rack.id })}
+          className={cn(
+            "w-full h-6 px-1.5 rounded-[5px] border font-mono text-[11px] cursor-pointer truncate disabled:opacity-50",
+            !rack.routeFits
+              ? "bg-warn-tint border-warn text-warn"
+              : "bg-base border-hairline text-ink hover:bg-hover-fill"
+          )}
         >
           {rack.outputLabel}
         </button>
@@ -311,74 +511,97 @@ export function RackView() {
             gainDb={rack.gainDb}
             muted={rack.muted}
             showScale
-            onDragLive={(db) => spStore.setRackGainLive(rack.id, db)}
-            onCommit={(db) => spStore.setRackGain(rack.id, db)}
+            onDragLive={(db) => store.setRackGainLive(rack.id, db)}
+            onCommit={(db) => void store.setRackGain(rack.id, db)}
           />
         </div>
         <Toggle
           tone="warn"
+          disabled={disabled}
           pressed={rack.muted}
-          onPressedChange={() => spStore.toggleRackMute(rack.id)}
+          onPressedChange={() => void store.toggleRackMute(rack.id)}
           className="w-full"
         >
           Mute
         </Toggle>
       </aside>
 
-      {/* 5. Hot Plug-ins Rail (176 px) — 2-column compact tile grid fits ALL 12 pins at 1512×982 with zero scroll! */}
+      {/* 5. Hot Plug-ins Rail (176 px) */}
       <aside
         style={{ width: SP_LAYOUT.RACK_HOT_RAIL }}
         className="shrink-0 rounded-[10px] border border-hairline bg-surface p-2 flex flex-col justify-between gap-1.5 overflow-hidden"
       >
         <div className="flex items-center justify-between px-0.5 shrink-0">
           <span className="text-[12px] font-semibold text-ink">Hot plug-ins</span>
-          <span className="font-mono text-[10px] text-ink-dim">{hotPlugins.length}/12</span>
+          <span className="font-mono text-[10px] text-ink-dim">
+            {hotPlugins.length}/{SP_LAYOUT.MAX_HOT_PLUGINS}
+          </span>
         </div>
 
         <div className="flex-1 min-h-0 grid grid-cols-2 grid-rows-6 gap-1 overflow-hidden">
-          {hotPlugins.slice(0, 12).map((pin) => {
-            const pRack = racks.find((r) => r.id === pin.rackId);
-            const pSlot = pRack?.slots[pin.slotIndex];
+          {hotPlugins.slice(0, SP_LAYOUT.MAX_HOT_PLUGINS).map((pin) => {
+            const pRackIdx = racks.findIndex((r) => r.id === pin.rackId);
+            const pRack = pRackIdx >= 0 ? racks[pRackIdx] : null;
+            const pSlotIdx = pRack ? pRack.slots.findIndex((sl) => sl.id === pin.slotId) : -1;
+            const pSlot = pRack && pSlotIdx >= 0 ? pRack.slots[pSlotIdx] : null;
             if (!pRack || !pSlot) return null;
-            const active = pRack.id === rack.id && pin.slotIndex === selectedSlotIndex;
+            const active = pRack.id === rack.id && pSlot.id === activeSlot?.id;
             return (
               <div
-                key={`${pin.rackId}-${pin.slotIndex}`}
-                onClick={() => spStore.openSlot(pin.rackId, pin.slotIndex)}
+                key={`${pin.rackId}-${pin.slotId}`}
+                onClick={() => store.selectSlot(pin.rackId, pSlotIdx)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
                     e.stopPropagation();
-                    spStore.openSlot(pin.rackId, pin.slotIndex);
+                    store.selectSlot(pin.rackId, pSlotIdx);
                   }
                 }}
                 role="button"
                 tabIndex={0}
                 className={cn(
-                  "group relative rounded-[6px] border p-1 flex flex-col justify-between cursor-pointer overflow-hidden min-h-0",
+                  "group relative rounded-[6px] border p-1.5 flex flex-col justify-between cursor-pointer overflow-hidden min-h-0",
                   active
                     ? "border-accent bg-info-tint/30"
                     : "border-hairline bg-base hover:bg-hover-fill"
                 )}
               >
-                <PluginThumb accent={pSlot.accentHue} name={pSlot.name} className="w-full flex-1 min-h-[16px]" />
-                <div className="pt-0.5 leading-tight">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="font-mono text-[9px] text-ink-dim">
+                    {String(pRackIdx + 1).padStart(2, "0")}
+                  </span>
+                  <span
+                    className={cn(
+                      "w-1.5 h-1.5 rounded-full shrink-0",
+                      pSlot.editorOpen
+                        ? "bg-info"
+                        : pSlot.state === "ready"
+                          ? "bg-success"
+                          : pSlot.state === "missing" || pSlot.state === "failed"
+                            ? "bg-fault"
+                            : "bg-ink-faint"
+                    )}
+                  />
+                </div>
+                <div className="leading-tight">
                   <div className="text-[10px] font-semibold text-ink truncate">{pSlot.name}</div>
                   <div className="text-[9px] text-ink-dim group-hover:text-ink truncate">
-                    {String(pRack.index).padStart(2, "0")} {pRack.name}
+                    {pRack.name}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    spStore.togglePinSlot(pin.rackId, pin.slotIndex);
-                  }}
-                  aria-label={`Unpin ${pSlot.name}`}
-                  className="hidden group-hover:flex absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-surface border border-hairline items-center justify-center text-ink cursor-pointer"
-                >
-                  <X className="w-2.5 h-2.5" />
-                </button>
+                {!disabled && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void store.togglePinSlot(pin.rackId, pin.slotId);
+                    }}
+                    aria-label={`Unpin ${pSlot.name}`}
+                    className="hidden group-hover:flex absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-surface border border-hairline items-center justify-center text-ink cursor-pointer"
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                )}
               </div>
             );
           })}
@@ -387,8 +610,10 @@ export function RackView() {
         <Button
           size="sm"
           variant="outline"
-          disabled={!activeSlot}
-          onClick={() => spStore.togglePinSlot(rack.id, selectedSlotIndex)}
+          disabled={disabled || !activeSlot}
+          onClick={() => {
+            if (activeSlot) void store.togglePinSlot(rack.id, activeSlot.id);
+          }}
           className="w-full shrink-0"
         >
           {isPinned ? "Unpin selected" : "+ Pin selected"}

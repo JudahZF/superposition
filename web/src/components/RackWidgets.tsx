@@ -1,5 +1,10 @@
 import * as React from "react";
-import { spMeterBus, spMeterDbToNorm, type RackMeterSample } from "@/engine/meterBus";
+import {
+  spMeterBus,
+  spMeterDbToNorm,
+  type LiveTelemetry,
+  type RackMeterSample,
+} from "@/engine/meterBus";
 import { faderDbToPos, faderPosToDb, formatDb, SP_LAYOUT, TOKENS } from "@/lib/tokens";
 import { cn } from "@/lib/utils";
 
@@ -12,8 +17,8 @@ const RACK_SCALE = [
 ];
 
 /**
- * 100% GPU-composited neutral meter bars for Superposition racks (In L/R + Out L/R).
- * Uses `scaleY` and `translate3d` (with ResizeObserver-cached height) — zero layout thrashing.
+ * GPU-composited neutral meter bars for Superposition racks (In L/R + Out L/R).
+ * Uses `scaleY` and `translate3d` (with ResizeObserver-cached height) — zero React re-renders.
  */
 export const RackMeter = React.memo(function RackMeter({
   rackId,
@@ -36,6 +41,8 @@ export const RackMeter = React.memo(function RackMeter({
   const hotRRef = React.useRef<HTMLDivElement>(null);
   const holdLRef = React.useRef<HTMLDivElement>(null);
   const holdRRef = React.useRef<HTMLDivElement>(null);
+  const clipLRef = React.useRef<HTMLDivElement>(null);
+  const clipRRef = React.useRef<HTMLDivElement>(null);
 
   React.useEffect(() => {
     const el = wrapRef.current;
@@ -57,6 +64,8 @@ export const RackMeter = React.memo(function RackMeter({
       outRDb: -72,
       holdLDb: -72,
       holdRDb: -72,
+      inputClipped: false,
+      outputClipped: false,
     };
     const faultNorm = spMeterDbToNorm(SP_LAYOUT.METER_FAULT_DB);
 
@@ -89,6 +98,8 @@ export const RackMeter = React.memo(function RackMeter({
         holdRRef.current.style.opacity = hr > 0.02 ? "1" : "0";
         holdRRef.current.style.transform = `translate3d(0, ${((1 - hr) * (h - 2)).toFixed(2)}px, 0)`;
       }
+      if (clipLRef.current) clipLRef.current.style.opacity = sample.outputClipped ? "1" : "0";
+      if (clipRRef.current) clipRRef.current.style.opacity = sample.outputClipped ? "1" : "0";
     });
   }, [rackId]);
 
@@ -139,6 +150,7 @@ export const RackMeter = React.memo(function RackMeter({
               className="absolute inset-x-0 bg-fault will-change-transform"
             />
             <div ref={holdLRef} style={{ top: 0, opacity: 0, transform: "translate3d(0, 0, 0)" }} className="absolute inset-x-0 h-[2px] bg-warn will-change-transform" />
+            <div ref={clipLRef} style={{ opacity: 0 }} className="absolute top-0 inset-x-0 h-[3px] bg-fault" />
           </div>
           <div className="relative w-[6px] h-full rounded-[2px] bg-segment-off overflow-hidden">
             <div
@@ -152,6 +164,7 @@ export const RackMeter = React.memo(function RackMeter({
               className="absolute inset-x-0 bg-fault will-change-transform"
             />
             <div ref={holdRRef} style={{ top: 0, opacity: 0, transform: "translate3d(0, 0, 0)" }} className="absolute inset-x-0 h-[2px] bg-warn will-change-transform" />
+            <div ref={clipRRef} style={{ opacity: 0 }} className="absolute top-0 inset-x-0 h-[3px] bg-fault" />
           </div>
         </>
       )}
@@ -161,7 +174,7 @@ export const RackMeter = React.memo(function RackMeter({
 
 /**
  * Zero-React-commit pointer-capture vertical rack gain fader.
- * Uses GPU-composited `translate3d` during drag and commits to store only on release / keyboard.
+ * Uses GPU-composited `translate3d` during drag and commits to host on release / wheel / keyboard.
  */
 export const RackFader = React.memo(function RackFader({
   rackId,
@@ -228,7 +241,6 @@ export const RackFader = React.memo(function RackFader({
     if (!dragRef.current) apply(gainDb);
   }, [gainDb, apply]);
 
-  // Native non-passive wheel listener for fine/coarse gain adjustment
   React.useEffect(() => {
     const el = trackRef.current;
     if (!el) return;
@@ -237,7 +249,7 @@ export const RackFader = React.memo(function RackFader({
       e.preventDefault();
       const step = e.shiftKey ? 0.2 : 1.0;
       const cur = gainDbRef.current;
-      const base = Number.isFinite(cur) ? cur : -60;
+      const base = Number.isFinite(cur) && cur > -60 ? cur : -60;
       const next = e.deltaY < 0 ? Math.min(12, base + step) : base - step <= -60 ? -Infinity : base - step;
       onCommitRef.current(next);
     };
@@ -295,7 +307,6 @@ export const RackFader = React.memo(function RackFader({
     if (!Object.is(d.lastDb, d.startDb)) {
       d.onCommit(d.lastDb);
     }
-    // Snap visual to the currently displayed rack's gain in case the user switched racks mid-drag
     apply(gainDbRef.current);
   };
 
@@ -328,7 +339,7 @@ export const RackFader = React.memo(function RackFader({
           aria-label={`Gain ${rackName ?? rackId}`}
           aria-valuemin={-60}
           aria-valuemax={12}
-          aria-valuenow={Number.isFinite(gainDb) ? Math.round(gainDb * 10) / 10 : -60}
+          aria-valuenow={Number.isFinite(gainDb) && gainDb > -60 ? Math.round(gainDb * 10) / 10 : -60}
           aria-valuetext={formatDb(gainDb)}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
@@ -336,7 +347,7 @@ export const RackFader = React.memo(function RackFader({
           onPointerCancel={onPointerEnd}
           onLostPointerCapture={onPointerEnd}
           onKeyDown={(e) => {
-            const cur = Number.isFinite(gainDb) ? gainDb : -60;
+            const cur = Number.isFinite(gainDb) && gainDb > -60 ? gainDb : -60;
             if (e.key === "ArrowUp") {
               e.preventDefault();
               onCommit(Math.min(12, cur + 1));
@@ -384,7 +395,7 @@ export const RackFader = React.memo(function RackFader({
   );
 });
 
-/** 12-bar live Callback Load canvas (redraws ONLY when callbackVersion increments ~4 Hz). */
+/** 12-bar live Callback Load canvas (redraws ONLY when callbackVersion increments). */
 export function CallbackLoadBars() {
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
 
@@ -415,9 +426,11 @@ export function CallbackLoadBars() {
         const x = i * (bw + gap);
         ctx.fillStyle = TOKENS.segmentOff;
         ctx.fillRect(x, 0, bw, h);
-        const bh = Math.max(2, Math.round((pct / 100) * h));
-        ctx.fillStyle = pct >= 90 ? TOKENS.warn : TOKENS.text;
-        ctx.fillRect(x, h - bh, bw, bh);
+        if (pct > 0) {
+          const bh = Math.max(2, Math.round((pct / 100) * h));
+          ctx.fillStyle = pct >= 90 ? TOKENS.warn : TOKENS.text;
+          ctx.fillRect(x, h - bh, bw, bh);
+        }
       }
     };
     draw();
@@ -427,35 +440,38 @@ export function CallbackLoadBars() {
   return <canvas ref={canvasRef} style={{ width: 72, height: 20 }} className="block shrink-0" />;
 }
 
-/** Crisp procedural SVG plug-in editor thumbnail. */
-export const PluginThumb = React.memo(function PluginThumb({
-  accent,
-  name,
-  className,
+/**
+ * Isolated CPU load & deadline miss readout subscribed to spMeterBus so 30 Hz meter ticks
+ * never trigger TopBar or App re-renders.
+ */
+export const EngineTelemetryReadout = React.memo(function EngineTelemetryReadout({
+  fallbackOnline,
+  fallbackCpuLoad,
+  fallbackMisses,
 }: {
-  accent: string;
-  name: string;
-  className?: string;
+  fallbackOnline: boolean;
+  fallbackCpuLoad: number | null;
+  fallbackMisses: number | null;
 }) {
-  const isEq = name.includes("Q") || name.includes("soothe");
+  const [live, setLive] = React.useState<LiveTelemetry>(() => spMeterBus.getTelemetry());
+
+  React.useEffect(() => {
+    setLive(spMeterBus.getTelemetry());
+    return spMeterBus.subscribeTelemetry(setLive);
+  }, []);
+
+  const online = live.online || fallbackOnline;
+  const cpuLoad = live.online ? live.cpuLoad : fallbackCpuLoad;
+  const misses = live.online ? live.deadlineMisses : fallbackMisses;
+
+  if (!online) {
+    return <span>—% · — miss</span>;
+  }
+  const cpuText = cpuLoad === null ? "—" : `${Math.round(cpuLoad * 100)}`;
+  const missText = misses === null ? "—" : String(misses);
   return (
-    <svg viewBox="0 0 64 32" className={cn("rounded-[4px] bg-base border border-hairline shrink-0", className)} aria-hidden="true">
-      <rect x="0" y="0" width="64" height="6" fill="#181818" />
-      <circle cx="5" cy="3" r="1.3" fill={accent} />
-      {isEq ? (
-        <path
-          d="M 3 22 Q 16 25 26 14 T 46 19 T 61 16"
-          fill="none"
-          stroke={accent}
-          strokeWidth="1.6"
-        />
-      ) : (
-        <>
-          <circle cx="16" cy="19" r="5" fill="none" stroke={accent} strokeWidth="1.4" />
-          <circle cx="32" cy="19" r="5" fill="none" stroke="#818181" strokeWidth="1.2" />
-          <circle cx="48" cy="19" r="5" fill="none" stroke="#818181" strokeWidth="1.2" />
-        </>
-      )}
-    </svg>
+    <span>
+      {cpuText}% · {missText} miss
+    </span>
   );
 });
