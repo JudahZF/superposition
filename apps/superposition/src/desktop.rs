@@ -271,6 +271,19 @@ pub(crate) fn run(
     let result = tauri::Builder::default()
         .runtime(tauri_runtime_cef::Cef::default())
         .manage(state)
+        .setup(|app| {
+            tauri::WebviewWindowBuilder::new(
+                app,
+                "main",
+                tauri::WebviewUrl::App("index.html".into()),
+            )
+            .title("Superposition")
+            .inner_size(1280.0, 800.0)
+            .min_inner_size(960.0, 640.0)
+            .resizable(true)
+            .build()?;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             session_summary,
             save_session,

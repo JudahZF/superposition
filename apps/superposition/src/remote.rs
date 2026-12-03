@@ -21,7 +21,6 @@ use std::{
 };
 
 use sp_session::SessionController;
-use tauri::Manager as _;
 
 use crate::{ProductRuntime, default_application_support, default_session_root};
 
@@ -378,20 +377,11 @@ fn connect(arguments: &[String]) -> Result<(), String> {
     tauri::Builder::default()
         .runtime(tauri_runtime_cef::Cef::default())
         .setup(move |app| {
-            if let Some(main_window) = app.get_webview_window("main") {
-                main_window.set_title(&title)?;
-                main_window.navigate(parsed)?;
-            } else {
-                tauri::WebviewWindowBuilder::new(
-                    app,
-                    "remote",
-                    tauri::WebviewUrl::External(parsed),
-                )
+            tauri::WebviewWindowBuilder::new(app, "remote", tauri::WebviewUrl::External(parsed))
                 .title(title)
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(960.0, 640.0)
                 .build()?;
-            }
             Ok(())
         })
         .run(crate::desktop::tauri_context())
