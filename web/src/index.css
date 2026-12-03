@@ -1,0 +1,149 @@
+@layer ui-sdk;
+
+@import "tailwindcss";
+@import "@ui-sdk/core/web.css" layer(components);
+
+@font-face {
+  font-family: "Inter";
+  src: url("/fonts/Inter-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Inter";
+  src: url("/fonts/Inter-SemiBold.ttf") format("truetype");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "IBM Plex Mono";
+  src: url("/fonts/IBMPlexMono-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* Exact 17 Quanta approved interface tokens (brand-assets.md / tokens.rs parity) */
+@theme {
+  --color-base: #0a0a0a;
+  --color-surface: #111111;
+  --color-ink: #f5f5f5;
+  --color-ink-dim: #818181;
+  --color-ink-faint: #4d4d4d;
+  --color-hairline: #232323;
+  --color-segment-off: #262626;
+  --color-hover-fill: #1a1a1a;
+  --color-accent: #346bf1;
+  --color-accent-ink: #ffffff;
+  --color-success: #10b981;
+  --color-warn: #fe9a00;
+  --color-warn-tint: #312108;
+  --color-fault: #fb414a;
+  --color-fault-tint: #301214;
+  --color-info: #3b82f6;
+  --color-info-tint: #111c2d;
+
+  --color-background: var(--color-base);
+  --color-foreground: var(--color-ink);
+  --color-card: var(--color-surface);
+  --color-card-foreground: var(--color-ink);
+  --color-popover: var(--color-surface);
+  --color-popover-foreground: var(--color-ink);
+  --color-primary: var(--color-accent);
+  --color-primary-foreground: var(--color-accent-ink);
+  --color-border: var(--color-hairline);
+  --color-ring: var(--color-accent);
+
+  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  font-size: 16px;
+}
+
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background-color: var(--color-base);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 17px;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.rack-well {
+  background-color: var(--color-base);
+  border: 1px solid var(--color-hairline);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.85);
+}
+
+.rack-keycap {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.fader-cap {
+  background: linear-gradient(
+    180deg,
+    #2d2d2d 0%,
+    #1c1c1c 44%,
+    #121212 50%,
+    #1c1c1c 56%,
+    #262626 100%
+  );
+  border: 1px solid #484848;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 2px 4px rgba(0, 0, 0, 0.85);
+}
+
+.pixelated-canvas {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: var(--color-base);
+}
+::-webkit-scrollbar-thumb {
+  background: var(--color-segment-off);
+  border-radius: 3px;
+}

@@ -169,17 +169,7 @@ fingerprint without clearing other failure records.
 
 ## Remote operation
 
-`superposition --serve` runs the engine and the normal UI against a headless `egui::Context`;
-`superposition --connect HOST` opens a window that shows it (`sp-remote`). The client sends each
-frame's `egui::RawInput`; the engine runs a UI frame for that input, tessellates it, and sends the
-meshes and texture changes, which the client paints. The client therefore shows exactly the
-engine's UI, and streamed plug-in editors arrive as textures in it. The transport is QUIC with
-TLS 1.3 and self-signed identities. An unknown client pairs once with the six-digit code the
-engine prints: SPAKE2 over the connection, confirmed by HMACs over both certificate
-fingerprints, after which each side pins the other. One client controls; other clients watch
-until they take control. A client that joins late first receives every live texture in full.
-The engine renders only for input or a requested repaint, so an idle engine and client use
-almost no CPU.
+`superposition --serve` runs the headless engine and serves the web operator UI (`web/dist`, built with React 19 + shadcn/ui + `@ui-sdk/react`) over HTTP; `superposition --connect HOST[:PORT]` opens the Tauri 3 + Chromium (`tauri-runtime-cef`) desktop shell pointed at the served engine. The desktop app itself hosts `web/dist` inside Tauri 3 + CEF and exposes `SessionController` and `ProductRuntime` via Tauri IPC commands.
 
 ### macOS editor streaming
 
@@ -265,7 +255,7 @@ Both allow use in a closed-source product if the copyright and licence notices s
 
 ## Package direction and VST3 boundary
 
-`sp-model` defines durable domain types. `sp-protocol` defines versioned wire records. `sp-shared-memory` owns safe fixed-layout and slot primitives, while `sp-shared-memory-os` owns the platform mapping, clock, wake, and scheduling FFI (macOS, Linux, and Windows under Wine). `sp-rack-lane` owns one rack lane (bank pair, gate, ticket, dry delay, and fades; see [rack lanes](#rack-lanes-shared-with-lambda)). `sp-engine` owns graph and mixing foundations. `sp-audio-io` contains platform-neutral endpoint types, callback contracts, the product renderer, and the rack dispatcher; `sp-audio-io-macos` owns the direct AUHAL implementation and `sp-audio-io-linux` the JACK implementation. `sp-supervisor`, `sp-session`, `sp-midi`, and `sp-ui` remain outside the callback dependency path.
+`sp-model` defines durable domain types. `sp-protocol` defines versioned wire records. `sp-shared-memory` owns safe fixed-layout and slot primitives, while `sp-shared-memory-os` owns the platform mapping, clock, wake, and scheduling FFI (macOS, Linux, and Windows under Wine). `sp-rack-lane` owns one rack lane (bank pair, gate, ticket, dry delay, and fades; see [rack lanes](#rack-lanes-shared-with-lambda)). `sp-engine` owns graph and mixing foundations. `sp-audio-io` contains platform-neutral endpoint types, callback contracts, the product renderer, and the rack dispatcher; `sp-audio-io-macos` owns the direct AUHAL implementation and `sp-audio-io-linux` the JACK implementation. `sp-supervisor`, `sp-session`, `sp-midi`, and the `web/` operator UI remain outside the callback dependency path.
 
 Bundle discovery and scanning are platform-specific. macOS searches the
 system and user `Library/Audio/Plug-Ins/VST3` folders and reads the bundle's

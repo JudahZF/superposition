@@ -41,6 +41,17 @@ jobs:
       - name: Confirm macOS runner
         run: test "$(uname -s)" = Darwin
 
+      - name: Install Ninja and frontend toolchain
+        run: |
+          brew install ninja node@22 pnpm
+          echo "$(brew --prefix node@22)/bin" >> "$GITHUB_PATH"
+
+      - name: Check and build React console UI
+        run: |
+          cd web
+          pnpm install --frozen-lockfile
+          pnpm run check
+
       - name: Install dependency policy tools
         uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853
         with:
@@ -106,6 +117,9 @@ jobs:
         # The dev shell pins Rust, JACK, Xvfb, mingw, and the Wine build Windows plug-ins use.
         uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31.11.2
 
+      - name: Check and build React console UI
+        run: nix develop -c bash -lc 'cd web && pnpm install --frozen-lockfile && pnpm run check'
+
       - name: Check formatting
         run: nix develop -c cargo fmt --all -- --check
 
@@ -123,7 +137,9 @@ jobs:
 
       - name: Type-check the macOS code
         # Rust only: zig supplies the C headers, the Objective-C shims are skipped, nothing links.
-        run: nix develop -c env SUPERPOSITION_SKIP_NATIVE_SHIMS=1 cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
+        # Exclude the desktop shell (`superposition`) because `cef-dll-sys` builds Apple's CEF C++
+        # wrapper via CMake/Ninja against AppKit; the macOS runner above checks it natively.
+        run: nix develop -c env SUPERPOSITION_SKIP_NATIVE_SHIMS=1 cargo clippy --workspace --exclude superposition --all-targets --target aarch64-apple-darwin -- -D warnings
 
       - name: Run tests
         # Includes the Xvfb window-streamer test and the remote loopback test.

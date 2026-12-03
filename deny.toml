@@ -6,12 +6,11 @@ ignore = [
     # runtime input, so the quick-xml denial-of-service issues do not reach the app.
     { id = "RUSTSEC-2026-0194", reason = "quick-xml only parses trusted Wayland/XCB protocol XML at build time" },
     { id = "RUSTSEC-2026-0195", reason = "quick-xml only parses trusted Wayland/XCB protocol XML at build time" },
-    { id = "RUSTSEC-2024-0436", reason = "paste is an unmaintained proc-macro used only at build time by non-macOS dependencies" },
-    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is an unmaintained egui dependency with no reported vulnerability or available safe upgrade" },
-    # eframe's Linux accessibility bridge (accesskit → AT-SPI over D-Bus); no vulnerability.
-    { id = "RUSTSEC-2026-0371", reason = "zbus_names/zvariant are unmaintained, reached only through eframe's Linux AT-SPI accessibility; no reported vulnerability" },
-    { id = "RUSTSEC-2026-0370", reason = "zbus_names/zvariant are unmaintained, reached only through eframe's Linux AT-SPI accessibility; no reported vulnerability" },
-    { id = "RUSTSEC-2026-0372", reason = "zbus_names/zvariant are unmaintained, reached only through eframe's Linux AT-SPI accessibility; no reported vulnerability" },
+    { id = "RUSTSEC-2025-0057", reason = "fxhash is an unmaintained transitive dependency of tauri-utils/kuchikiki with no reported vulnerability or available safe upgrade" },
+    # Linux D-Bus dev-dependency (zbus -> zbus_names/zvariant); no vulnerability.
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names/zvariant are unmaintained, reached only through zbus dev-dependencies; no reported vulnerability" },
+    { id = "RUSTSEC-2026-0370", reason = "zbus_names/zvariant are unmaintained, reached only through zbus dev-dependencies; no reported vulnerability" },
+    { id = "RUSTSEC-2026-0372", reason = "zbus_names/zvariant are unmaintained, reached only through zbus dev-dependencies; no reported vulnerability" },
 ]
 
 [bans]
@@ -27,7 +26,10 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
-    "BSL-1.0",
+    # libbz2-rs-sys, build-time only through download-cef (cef-dll-sys). Permissive.
+    "bzip2-1.0.6",
+    # webpki-roots, build-time only through ureq -> download-cef (cef-dll-sys). Permissive data license.
+    "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
     # minicbor, through the Tunnel crates. Permissive.
@@ -35,8 +37,6 @@ allow = [
     # audio_thread_priority, unmodified, through tunnel-host. File-level copyleft: changes to its
     # files would have to be published; using it does not affect Superposition's licence.
     "MPL-2.0",
-    "OFL-1.1",
-    "Ubuntu-font-1.0",
     "Unicode-3.0",
     "Zlib",
 ]

@@ -3,6 +3,12 @@
 //! All plug-in discovery and hosting is driven from this process, but all third-party code stays
 //! in the scanner or one retained worker process per rack.
 
+#![allow(
+    dead_code,
+    reason = "retained ProductRuntime / platform_audio / editor_display APIs for live Tauri IPC wiring"
+)]
+
+mod desktop;
 #[cfg(target_os = "linux")]
 mod doctor;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -16,7 +22,6 @@ mod maintenance_tests;
 #[cfg(audio_backend)]
 mod platform_audio;
 mod remote;
-mod ui;
 #[cfg(all(test, target_os = "linux", audio_backend))]
 mod wine_tests;
 
@@ -33,7 +38,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui;
 use sp_protocol::{
     control::{
         BankIdentity, ControlOperation, ControlResponse, ControlResponseStatus, ControlTarget,
@@ -59,8 +63,6 @@ use sp_supervisor::{
     WorkerControlSession,
 };
 use sp_wine::WineEnvironment;
-
-use ui::LiveRackApp;
 
 const QUARANTINE_THRESHOLD: u32 = 3;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -4320,7 +4322,8 @@ fn worker_arguments(
     ]
 }
 
-fn main() -> eframe::Result<()> {
+#[tauri_runtime_cef::cef_entry_point]
+fn main() -> std::process::ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(target_os = "linux")]
     if arguments.iter().any(|argument| argument == "--doctor") {
@@ -4338,20 +4341,25 @@ fn main() -> eframe::Result<()> {
     if remote::is_remote(&arguments) {
         if let Err(error) = remote::run(&arguments) {
             eprintln!("Superposition: {error}");
-            std::process::exit(1);
+            return std::process::ExitCode::FAILURE;
         }
-        return Ok(());
+        return std::process::ExitCode::SUCCESS;
     }
     if !arguments.is_empty() {
         if let Err(error) = headless::run(&arguments) {
             eprintln!("Superposition: {error}");
-            std::process::exit(1);
+            return std::process::ExitCode::FAILURE;
         }
-        return Ok(());
+        return std::process::ExitCode::SUCCESS;
     }
     let session_root = default_session_root();
-    let controller = SessionController::open(&session_root)
-        .map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
+    let controller = match SessionController::open(&session_root) {
+        Ok(controller) => controller,
+        Err(error) => {
+            eprintln!("Superposition: cannot open session: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let recovery_offered = controller.recovery_offered();
     let runtime = ProductRuntime::open(default_application_support()).map(|mut runtime| {
         if let Some(settings) = &controller.document().model.audio_settings {
@@ -4359,25 +4367,13 @@ fn main() -> eframe::Result<()> {
         }
         runtime
     });
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 720.0])
-            .with_min_inner_size([960.0, 640.0])
-            .with_title("Superposition"),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Superposition",
-        native_options,
-        Box::new(move |cc| {
-            ui::install_style(&cc.egui_ctx);
-            Ok(Box::new(LiveRackApp::new(
-                controller,
-                recovery_offered,
-                runtime,
-            )))
-        }),
-    )
+    match desktop::run(controller, recovery_offered, runtime) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Superposition: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 /// The catalog, quarantine, Wine prefix, and remote identity live here.

@@ -5,3 +5,6 @@
 *.profraw
 *.profdata
 /.claude/worktrees
+/web/node_modules/
+/web/dist/
+/apps/superposition/gen/

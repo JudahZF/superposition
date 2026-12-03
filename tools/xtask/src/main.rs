@@ -35,7 +35,7 @@ const REQUIRED_DIRECTORIES: &[&str] = &[
     "crates/sp-supervisor",
     "crates/sp-session",
     "crates/sp-midi",
-    "crates/sp-ui",
+    "web",
     "tools/xtask",
     "compatibility",
 ];
@@ -78,9 +78,9 @@ const REQUIRED_PATHS: &[&str] = &[
     "crates/sp-session/src/lib.rs",
     "crates/sp-midi/Cargo.toml",
     "crates/sp-midi/src/lib.rs",
-    "crates/sp-ui/Cargo.toml",
-    "crates/sp-ui/src/design/tokens.rs",
-    "crates/sp-ui/src/design/theme.rs",
+    "web/package.json",
+    "web/src/lib/tokens.ts",
+    "web/src/index.css",
     "tools/xtask/Cargo.toml",
     "tools/xtask/src/main.rs",
 ];
