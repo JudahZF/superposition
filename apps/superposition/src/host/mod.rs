@@ -51,6 +51,8 @@ const TICK_INTERVAL: Duration = Duration::from_millis(25);
 const LOAD_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 /// Scene fade used for new scenes until a scene sets its own.
 const DEFAULT_FADE_MS: u32 = 250;
+/// Stack for the host thread, which owns the runtime and starts the engine.
+const HOST_STACK_BYTES: usize = 64 << 20;
 
 /// Session document, plug-in runtime, audio engine, and MIDI input of one running product.
 pub(crate) struct Host {
@@ -685,6 +687,9 @@ pub(crate) fn spawn(
     let host_windows = windows.clone();
     let thread = std::thread::Builder::new()
         .name("sp-host".to_owned())
+        // The renderer the host builds on engine start is large in a debug build and overflows a
+        // default 2 MiB thread stack; the tests run the runtime on the same size (`wine_tests`).
+        .stack_size(HOST_STACK_BYTES)
         .spawn(move || {
             let mut host = Host::new(controller, product);
             host.windows = host_windows;
