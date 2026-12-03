@@ -394,7 +394,7 @@ fn connect(arguments: &[String]) -> Result<(), String> {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .run(crate::desktop::tauri_context())
         .map_err(|error| error.to_string())
 }
 

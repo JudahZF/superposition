@@ -10,9 +10,26 @@ class SuperpositionStore {
   private state: SessionState = createDemoSession();
   private listeners = new Set<Listener>();
   private liveGains = new Map<string, number>();
+  private hostSyncState: "standalone" | "hydrating" | "ready" | "error" = "standalone";
 
   constructor() {
     if (typeof window !== "undefined") {
+      if (this.hasTauriIpc()) {
+        this.hostSyncState = "hydrating";
+        this.state = {
+          ...this.state,
+          dirty: false,
+          racks: [],
+          pages: [{ id: "page-1", index: 1, name: "All Racks", rackIds: [] }],
+          activePageId: "page-1",
+          hotPlugins: [],
+          scenes: [],
+          activeSceneId: "",
+          catalog: [],
+          selectedRackId: "",
+          statusMessage: "Loading host session…",
+        };
+      }
       spMeterBus.startDemo(
         () => this.state.racks.map((r) => r.id),
         (id) => {
@@ -24,7 +41,9 @@ class SuperpositionStore {
           };
         }
       );
-      this.hydrateFromHost();
+      if (this.hostSyncState === "hydrating") {
+        this.hydrateFromHost();
+      }
     }
   }
 
@@ -310,6 +329,18 @@ class SuperpositionStore {
     }));
   }
 
+  private hasTauriIpc(): boolean {
+    if (typeof window === "undefined") return false;
+    const internals = (
+      window as Window & {
+        __TAURI_INTERNALS__?: {
+          invoke?: <R>(cmd: string, payload?: Record<string, unknown>) => Promise<R>;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    return typeof internals?.invoke === "function";
+  }
+
   private invokeTauri<T>(command: string, args?: Record<string, unknown>): Promise<T> | null {
     if (typeof window === "undefined") return null;
     const internals = (
@@ -339,70 +370,127 @@ class SuperpositionStore {
   private hydrateFromHost(): void {
     const ipc = this.invokeTauri<{
       dirty: boolean;
-      racks: Array<{ id: string; name: string; gain_db: number; muted: boolean; bypassed: boolean }>;
+      racks: Array<{
+        id: string;
+        name: string;
+        input_label: string;
+        output_label: string;
+        gain_db: number;
+        muted: boolean;
+        bypassed: boolean;
+        slots: Array<{
+          id: string;
+          name: string;
+          vendor: string;
+          platform: string;
+          bypassed: boolean;
+          sidechain: string | null;
+        }>;
+      }>;
       catalog: Array<{ id: string; name: string; vendor: string; platform: string }>;
     }>("session_summary");
     if (!ipc) return;
     void ipc
       .then((summary) => {
+        this.hostSyncState = "ready";
         this.update((s) => {
           const catalog = this.mapHostCatalog(summary.catalog);
-          const racks =
-            summary.racks.length > 0
-              ? summary.racks.map((hr, idx) => ({
-                  id: hr.id,
-                  index: idx + 1,
-                  name: hr.name,
-                  inputLabel: "In 1-2",
-                  outputLabel: "Out 1-2",
-                  routeWarning: false,
-                  gainDb: hr.gain_db <= -60 ? -Infinity : hr.gain_db,
-                  muted: hr.muted,
-                  bypassed: hr.bypassed,
-                  pipelined: false,
-                  slots: [null, null, null, null, null, null, null, null] as SessionState["racks"][number]["slots"],
-                }))
-              : s.racks;
+          const racks = summary.racks.map((hr, idx) => {
+            const slots: SessionState["racks"][number]["slots"] = Array.from(
+              { length: Math.max(8, hr.slots.length) },
+              (_, slotIdx) => {
+                const hs = hr.slots[slotIdx];
+                if (!hs) return null;
+                return {
+                  id: hs.id,
+                  name: hs.name,
+                  vendor: hs.vendor,
+                  platform: hs.platform === "Windows (Wine)" ? ("windows" as const) : ("native" as const),
+                  state: hs.bypassed ? ("bypassed" as const) : ("ready" as const),
+                  bypassed: hs.bypassed,
+                  sidechain: hs.sidechain,
+                  previewAge: "live",
+                  accentHue: "#3B82F6",
+                  editorOpen: false,
+                  editorPoppedOut: false,
+                  latencySamples: 0,
+                };
+              }
+            );
+            return {
+              id: hr.id,
+              index: idx + 1,
+              name: hr.name,
+              inputLabel: hr.input_label,
+              outputLabel: hr.output_label,
+              routeWarning: false,
+              gainDb: hr.gain_db <= -60 ? -Infinity : hr.gain_db,
+              muted: hr.muted,
+              bypassed: hr.bypassed,
+              pipelined: false,
+              slots,
+            };
+          });
           return {
             ...s,
             dirty: summary.dirty,
             catalog,
             racks,
-            selectedRackId: racks[0]?.id ?? s.selectedRackId,
+            pages: [{ id: "page-1", index: 1, name: "All Racks", rackIds: racks.map((r) => r.id) }],
+            activePageId: "page-1",
+            hotPlugins: [],
+            scenes: [],
+            activeSceneId: "",
+            selectedRackId: racks[0]?.id ?? "",
+            statusMessage: `Loaded host session (${racks.length} racks)`,
           };
         });
       })
-      .catch(() => {
-        // Keep demo session if host summary fails
+      .catch((err: unknown) => {
+        this.hostSyncState = "error";
+        this.update((s) => ({
+          ...s,
+          statusMessage: `Host session unavailable: ${String(err)}`,
+        }));
       });
   }
 
   saveSession(): void {
-    const racksPayload = this.state.racks.map((r) => ({
-      id: r.id,
-      name: r.name,
-      gain_db: Number.isFinite(r.gainDb) ? r.gainDb : -120,
-      muted: r.muted,
-      bypassed: r.bypassed,
-    }));
-    const ipc = this.invokeTauri<void>("save_session", { racks: racksPayload });
-    if (ipc) {
-      this.update((s) => ({ ...s, statusMessage: `Saving ${s.sessionName}…` }));
-      void ipc
-        .then(() => {
-          this.update((s) => ({
-            ...s,
-            dirty: false,
-            statusMessage: `Saved ${s.sessionName}`,
-          }));
-        })
-        .catch((err: unknown) => {
-          this.update((s) => ({
-            ...s,
-            statusMessage: `Save failed: ${String(err)}`,
-          }));
-        });
+    if (this.hostSyncState === "hydrating") {
+      this.update((s) => ({ ...s, statusMessage: "Waiting for host session to load before saving…" }));
       return;
+    }
+    if (this.hostSyncState === "error") {
+      this.update((s) => ({ ...s, statusMessage: "Cannot save: host session failed to load" }));
+      return;
+    }
+    if (this.hostSyncState === "ready") {
+      const racksPayload = this.state.racks.map((r) => ({
+        id: r.id,
+        name: r.name,
+        gain_db: Number.isFinite(r.gainDb) ? r.gainDb : -120,
+        muted: r.muted,
+        bypassed: r.bypassed,
+      }));
+      const ipc = this.invokeTauri<void>("save_session", { racks: racksPayload });
+      if (ipc) {
+        this.update((s) => ({ ...s, statusMessage: `Saving ${s.sessionName}…` }));
+        void ipc
+          .then(() => {
+            this.update((s) => ({
+              ...s,
+              dirty: false,
+              statusMessage: `Saved ${s.sessionName}`,
+            }));
+          })
+          .catch((err: unknown) => {
+            this.update((s) => ({
+              ...s,
+              statusMessage: `Save failed: ${String(err)}`,
+            }));
+          });
+        return;
+      }
     }
     this.update((s) => ({
       ...s,
