@@ -3,15 +3,10 @@
 //! All plug-in discovery and hosting is driven from this process, but all third-party code stays
 //! in the scanner or one retained worker process per rack.
 
-#![allow(
-    dead_code,
-    reason = "editor-streaming hooks (Linux private display, macOS --serve) wait for a web stream viewer"
-)]
-
 mod desktop;
 #[cfg(target_os = "linux")]
 mod doctor;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 mod editor_display;
 #[cfg(audio_backend)]
 mod engine;
@@ -178,9 +173,6 @@ pub(crate) struct ProductRuntime {
     /// Linux: the private display that editors draw on, and its window streamer.
     #[cfg(target_os = "linux")]
     editor_display: Option<editor_display::EditorDisplay>,
-    /// macOS: the socket workers stream their editor windows to, while serving remote clients.
-    #[cfg(target_os = "macos")]
-    editor_stream: Option<editor_display::EditorStreamSocket>,
 }
 
 /// How one rack position is produced by a live layout change.
@@ -844,8 +836,6 @@ impl ProductRuntime {
             mixed_restart_budgets: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             editor_display,
-            #[cfg(target_os = "macos")]
-            editor_stream: None,
         };
         #[cfg(target_os = "linux")]
         runtime.share_display_with_wine();
@@ -2632,10 +2622,6 @@ impl ProductRuntime {
         Ok(())
     }
 
-    pub(crate) fn native_editor_pending(&self) -> bool {
-        !self.editor_requests.is_empty()
-    }
-
     /// Delivers one completed editor request. A successful open marks the slot's editor open;
     /// picture polls learn when the user closes it.
     pub(crate) fn poll_native_editor_result(
@@ -2911,6 +2897,7 @@ impl ProductRuntime {
         })
     }
 
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn maintenance_pending(&self) -> bool {
         self.workers.values().any(|worker| {
             worker.maintenance.as_ref().is_some_and(|maintenance| {
