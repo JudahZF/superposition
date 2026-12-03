@@ -22,6 +22,12 @@ sp-wine = { path = "../../crates/sp-wine" }
 tauri = { version = "3.0.0-alpha.6", features = ["gtk4"] }
 tauri-runtime-cef = "3.0.0-alpha.7"
 
+[features]
+default = ["bundled-web"]
+# Serves `web/dist` from the binary. Without it (`--no-default-features`) the window loads
+# `devUrl` from tauri.conf.json, so `pnpm --dir web dev` gives live reload.
+bundled-web = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = "3.0.0-alpha.4"
 
