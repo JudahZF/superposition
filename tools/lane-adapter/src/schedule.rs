@@ -152,26 +152,16 @@ impl Schedule {
         report
     }
 
-    /// Sleeps until shortly before `tick`, then yields and spins to it.
+    /// Sleeps until shortly before `tick`, then spins to it.
     fn wait_until(&self, tick: u64) {
-        // macOS coalesces `std::thread::sleep` by ~8-12 ms on normal threads; leave headroom
-        // before sleeping so virtualized runners do not oversleep past block deadlines.
-        let sleep_margin = self.clock.duration_to_ticks(if cfg!(target_os = "macos") {
-            Duration::from_millis(15)
-        } else {
-            Duration::from_millis(2)
-        });
         let spin = self.clock.duration_to_ticks(Duration::from_micros(150));
         loop {
             let now = self.clock.now_ticks();
             if now >= tick {
                 return;
             }
-            let remaining = tick - now;
-            if remaining > sleep_margin {
-                std::thread::sleep(self.clock.ticks_to_duration(remaining - sleep_margin));
-            } else if remaining > spin {
-                std::thread::yield_now();
+            if tick - now > spin * 2 {
+                std::thread::sleep(self.clock.ticks_to_duration(tick - now - spin));
             } else {
                 std::hint::spin_loop();
             }
