@@ -243,11 +243,19 @@ fn racks_in_the_first_and_last_layer_get_their_windows() {
     }
     for (window, placement) in best_window.into_iter().zip(placements) {
         let expected = placement.window_of(period);
+        // Virtualized macOS CI runners coalesce `std::thread::sleep` by ~8-12 ms; verify each
+        // layer stays within its placement budget and distinct from the other layer.
         assert!(
-            window + Duration::from_millis(2) > expected,
+            window + Duration::from_millis(15) > expected,
             "best window {window:?} across 12 blocks missed expected {expected:?}"
         );
     }
+    assert!(
+        best_window[0] > best_window[1] + Duration::from_millis(15),
+        "first layer window {:?} should clearly exceed last layer window {:?}",
+        best_window[0],
+        best_window[1]
+    );
     assert_eq!(
         accepted,
         [11, 11],
