@@ -301,14 +301,17 @@ class SuperpositionStore {
         ...s,
         dirty: true,
         selectedRackId: id,
+        pages: s.pages.map((p) =>
+          p.id === s.activePageId ? { ...p, rackIds: [...p.rackIds, id] } : p
+        ),
         racks: [
           ...s.racks,
           {
             id,
             index: idx,
             name: `Rack ${String(idx).padStart(2, "0")}`,
-            inputLabel: `In ${idx}`,
-            outputLabel: `Out ${idx}`,
+            inputLabel: `In 1–2`,
+            outputLabel: `Out 1–2`,
             routeWarning: false,
             gainDb: 0,
             muted: false,
@@ -380,6 +383,7 @@ class SuperpositionStore {
         bypassed: boolean;
         slots: Array<{
           id: string;
+          plugin_unique_id: string;
           name: string;
           vendor: string;
           platform: string;
@@ -403,6 +407,7 @@ class SuperpositionStore {
                 if (!hs) return null;
                 return {
                   id: hs.id,
+                  pluginUniqueId: hs.plugin_unique_id,
                   name: hs.name,
                   vendor: hs.vendor,
                   platform: hs.platform === "Windows (Wine)" ? ("windows" as const) : ("native" as const),
@@ -471,6 +476,13 @@ class SuperpositionStore {
         gain_db: Number.isFinite(r.gainDb) ? r.gainDb : -120,
         muted: r.muted,
         bypassed: r.bypassed,
+        slots: r.slots
+          .filter((sl): sl is NonNullable<typeof sl> => sl !== null)
+          .map((sl) => ({
+            id: sl.id,
+            plugin_unique_id: sl.pluginUniqueId ?? sl.id,
+            bypassed: sl.bypassed,
+          })),
       }));
       const ipc = this.invokeTauri<void>("save_session", { racks: racksPayload });
       if (ipc) {

@@ -5,6 +5,7 @@ export type SetupTab = "audio" | "midi" | "plugins" | "diagnostics";
 
 export interface PluginSlot {
   id: string;
+  pluginUniqueId?: string;
   name: string;
   vendor: string;
   platform: "native" | "windows";
