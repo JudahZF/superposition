@@ -63,6 +63,7 @@ pub struct Schedule {
     period: u64,
     next_start: u64,
     block: u64,
+    yield_instead_of_sleep: bool,
 }
 
 impl Schedule {
@@ -75,7 +76,18 @@ impl Schedule {
             period,
             next_start: clock.now_ticks() + period,
             block: 0,
+            yield_instead_of_sleep: false,
         }
+    }
+
+    /// Uses `yield_now` + spin instead of `std::thread::sleep` when waiting for block edges.
+    ///
+    /// Useful in short timing tests on virtualized macOS runners where `std::thread::sleep`
+    /// can be coalesced by >100 ms.
+    #[must_use]
+    pub const fn with_yield_wait(mut self, enabled: bool) -> Self {
+        self.yield_instead_of_sleep = enabled;
+        self
     }
 
     /// When the next block starts, on the shared clock: the read deadline of the requests
@@ -161,7 +173,11 @@ impl Schedule {
                 return;
             }
             if tick - now > spin * 2 {
-                std::thread::sleep(self.clock.ticks_to_duration(tick - now - spin));
+                if self.yield_instead_of_sleep {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(self.clock.ticks_to_duration(tick - now - spin));
+                }
             } else {
                 std::hint::spin_loop();
             }
