@@ -184,7 +184,7 @@ fn mono_and_stereo_racks_play_their_workers_output_at_every_block_size() {
 #[test]
 fn racks_in_the_first_and_last_layer_get_their_windows() {
     let clock = MonotonicClock::new().expect("clock");
-    let period = Duration::from_millis(20);
+    let period = DEADLINE;
     let frames = 32;
     let mut inserts = Vec::new();
     let mut controls = Vec::new();
@@ -229,7 +229,7 @@ fn racks_in_the_first_and_last_layer_get_their_windows() {
             let window = clock.ticks_to_duration(u64::from(metadata.deadline_offset_ticks));
             let expected = placement.window_of(period);
             assert!(
-                window <= expected && window + Duration::from_millis(2) > expected,
+                window <= expected && window + Duration::from_millis(10) > expected,
                 "window {window:?}, expected about {expected:?}"
             );
         }

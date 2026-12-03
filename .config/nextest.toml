@@ -1,0 +1,7 @@
+# Run timing-sensitive lane-adapter tests without concurrent CPU-bound simulation suites
+# starving virtualized CI runner cores.
+[profile.default]
+
+[[profile.default.overrides]]
+filter = 'package(sp-lane-adapter)'
+threads-required = 'num-cpus'

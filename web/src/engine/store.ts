@@ -11,7 +11,6 @@ class SuperpositionStore {
   private listeners = new Set<Listener>();
   private liveGains = new Map<string, number>();
   private hostSyncState: "standalone" | "hydrating" | "ready" | "error" = "standalone";
-  private editRevision = 0;
 
   constructor() {
     if (typeof window !== "undefined") {
@@ -56,12 +55,8 @@ class SuperpositionStore {
   };
 
   private update(fn: (s: SessionState) => SessionState): void {
-    const prev = this.state;
-    const next = fn(prev);
-    if (next === prev) return;
-    if (next.dirty && next.racks !== prev.racks) {
-      this.editRevision++;
-    }
+    const next = fn(this.state);
+    if (next === this.state) return;
     this.state = next;
     for (const l of this.listeners) l();
   }
@@ -471,6 +466,23 @@ class SuperpositionStore {
       });
   }
 
+  private buildRacksSavePayload(racks: SessionState["racks"]) {
+    return racks.map((r) => ({
+      id: r.id,
+      name: r.name,
+      gain_db: Number.isFinite(r.gainDb) ? r.gainDb : -120,
+      muted: r.muted,
+      bypassed: r.bypassed,
+      slots: r.slots
+        .filter((sl): sl is NonNullable<typeof sl> => sl !== null)
+        .map((sl) => ({
+          id: sl.id,
+          plugin_unique_id: sl.pluginUniqueId ?? sl.id,
+          bypassed: sl.bypassed,
+        })),
+    }));
+  }
+
   saveSession(): void {
     if (this.hostSyncState === "hydrating") {
       this.update((s) => ({ ...s, statusMessage: "Waiting for host session to load before saving…" }));
@@ -481,21 +493,8 @@ class SuperpositionStore {
       return;
     }
     if (this.hostSyncState === "ready") {
-      const racksPayload = this.state.racks.map((r) => ({
-        id: r.id,
-        name: r.name,
-        gain_db: Number.isFinite(r.gainDb) ? r.gainDb : -120,
-        muted: r.muted,
-        bypassed: r.bypassed,
-        slots: r.slots
-          .filter((sl): sl is NonNullable<typeof sl> => sl !== null)
-          .map((sl) => ({
-            id: sl.id,
-            plugin_unique_id: sl.pluginUniqueId ?? sl.id,
-            bypassed: sl.bypassed,
-          })),
-      }));
-      const saveRev = this.editRevision;
+      const racksPayload = this.buildRacksSavePayload(this.state.racks);
+      const savedSnapshot = JSON.stringify(racksPayload);
       const ipc = this.invokeTauri<Array<{ id: string; input_label: string; output_label: string }>>(
         "save_session",
         { racks: racksPayload }
@@ -505,17 +504,20 @@ class SuperpositionStore {
         void ipc
           .then((assignedRoutes) => {
             const routeMap = new Map(assignedRoutes.map((entry) => [entry.id, entry]));
-            this.update((s) => ({
-              ...s,
-              dirty: this.editRevision !== saveRev ? s.dirty : false,
-              racks: s.racks.map((r) => {
-                const assigned = routeMap.get(r.id);
-                return assigned
-                  ? { ...r, inputLabel: assigned.input_label, outputLabel: assigned.output_label }
-                  : r;
-              }),
-              statusMessage: `Saved ${s.sessionName}`,
-            }));
+            this.update((s) => {
+              const unchanged = JSON.stringify(this.buildRacksSavePayload(s.racks)) === savedSnapshot;
+              return {
+                ...s,
+                dirty: unchanged ? false : s.dirty,
+                racks: s.racks.map((r) => {
+                  const assigned = routeMap.get(r.id);
+                  return assigned
+                    ? { ...r, inputLabel: assigned.input_label, outputLabel: assigned.output_label }
+                    : r;
+                }),
+                statusMessage: `Saved ${s.sessionName}`,
+              };
+            });
           })
           .catch((err: unknown) => {
             this.update((s) => ({
