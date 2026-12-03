@@ -134,11 +134,10 @@ The app sees that display only through `sp-window-streamer`, which the runtime s
 a socket in `$XDG_RUNTIME_DIR/superposition-<pid>/`. The streamer tracks every top-level and
 popup window, captures changed regions (Composite, DAMAGE, MIT-SHM), and sends them as
 zstd-compressed 64×64 tiles (`sp-window-stream` protocol: one controller, any number of
-viewers). The UI keeps one texture per window, draws each top-level window as an egui window and
-each popup over its parent, and forwards pointer, wheel, keys, and text, which the streamer injects
-with XTEST. Closing an editor's egui window closes the editor through its worker; closing any
-other window (an installer, a licence manager) sends `WM_DELETE_WINDOW`. If Xvfb or the streamer
-dies, the runtime restarts it and the UI reconnects.
+viewers), and injects a viewer's pointer, wheel, keys, and text with XTEST. If Xvfb or the
+streamer dies, the runtime restarts it. The web UI has no stream viewer yet: on Linux an open
+editor runs and sends its preview pictures, but its window is not visible to the operator. The
+host shuts the display down with the runtime when the window closes.
 
 Native editor parameter callbacks publish latest values into the worker's
 fixed-ID atomic mirror. Its loading-thread service writes a per-slot
@@ -169,13 +168,51 @@ fingerprint without clearing other failure records.
 
 ## Remote operation
 
-`superposition --serve` runs the headless engine and serves the web operator UI (`web/dist`, built with React 19 + shadcn/ui + `@ui-sdk/react`) over HTTP; `superposition --connect HOST[:PORT]` opens the Tauri 3 + Chromium (`tauri-runtime-cef`) desktop shell pointed at the served engine. The desktop app itself hosts `web/dist` inside Tauri 3 + CEF and exposes `SessionController` and `ProductRuntime` via Tauri IPC commands.
+The desktop window and `--serve` drive the same host. `host::Host` (`apps/superposition/src/host/`)
+owns the `SessionController` and the `ProductRuntime`, applies every operator action to the
+session and the running engine together, and answers one API: `Host::call(method, params)` with
+JSON params and result. Methods are named `noun.verb` (`rack.add`, `slot.setSidechain`,
+`scene.recall`, `session.save`, …); `web/src/engine/hostApi.ts` types each one. One host thread
+runs `Host::tick` every 25 ms (worker polls, editor results, parameter mirror, device-loss
+reconnect, MIDI Learn, engine-recalled scenes, editor pictures, autosave) and serves calls in
+between. `snapshot` returns the whole view with a `revision` that moves on every visible change;
+`meters` returns that revision with peaks since the previous call, so a client polls `meters`
+at about 30 Hz and refetches `snapshot` only when the revision moves.
+
+- **Desktop** (no arguments): Tauri 3 + Chromium (`tauri-runtime-cef`) hosts `web/dist` and
+  exposes one IPC command, `host_call(method, params)`. On exit (`RunEvent::Exit`) the host stops
+  audio and the workers and drops the runtime, which ends the private editor display. A clean
+  session is marked as a clean exit; unsaved changes are autosaved and offered for recovery at the
+  next start.
+- **`superposition --serve [--bind 127.0.0.1:PORT] [--name NAME] [--web DIR]`** runs the same
+  host without a window and serves HTTP on a loopback address only (default port 48220;
+  `--pair` is refused). `GET /` and other paths serve `web/dist` (or `--web DIR`,
+  `SUPERPOSITION_WEB_DIR`); `GET /api/status` returns the name, rack count, dirty flag, and
+  engine state; `POST /api/call` takes `{"method", "params"}` and returns the method's result
+  JSON, or `422` with `{"error"}`. A call needs `Content-Type: application/json`, which a
+  cross-site page cannot send without a CORS preflight (never granted), and a loopback `Host`
+  header, which blocks DNS rebinding; a TLS reverse proxy must forward with a loopback `Host`.
+  There is no authentication: reach the port only through SSH forwarding or such a proxy.
+  SIGINT or SIGTERM stops audio and the workers before exit.
+- **`superposition --connect HOST[:PORT]`** opens an unprivileged Tauri 3 + CEF window (no IPC
+  capability) on `http://` for loopback hosts and `https://` otherwise, and marks it with
+  `window.__SUPERPOSITION_TRANSPORT__ = "http"`. The served UI then calls that engine's
+  `POST /api/call` on its own origin, so it operates the served session exactly as the desktop
+  window operates a local one. A browser on the same origin works the same way.
+
+On macOS, `editor.open` opens a plug-in editor as a native window of its worker on the machine
+that runs the engine; a remote client sees only that the editor is open. The API reports when each
+editor picture was taken (`previewCapturedAtMs`) but does not serve the picture.
 
 ### macOS editor streaming
 
+Not active since the web UI replaced the egui UI: `--serve` no longer opens the editor stream
+socket, because no web viewer consumes it yet. The worker side and protocol below remain for that
+viewer.
+
 On macOS, editors are native windows of their workers. The local app does not stream them. The
-served engine (`--serve`) also streams them to remote clients, with the same `sp-window-stream`
-protocol and the same UI code as on Linux:
+served engine (`--serve`) also streamed them to remote clients, with the same `sp-window-stream`
+protocol as on Linux:
 
 - **Transport.** The engine listens on `$TMPDIR/superposition-<pid>/editors.sock` (mode 0600)
   and gives each worker the path in `SUPERPOSITION_EDITOR_STREAM`. The worker connects to it and
