@@ -184,7 +184,7 @@ fn mono_and_stereo_racks_play_their_workers_output_at_every_block_size() {
 #[test]
 fn racks_in_the_first_and_last_layer_get_their_windows() {
     let clock = MonotonicClock::new().expect("clock");
-    let period = DEADLINE;
+    let period = Duration::from_millis(20);
     let frames = 32;
     let mut inserts = Vec::new();
     let mut controls = Vec::new();
@@ -204,10 +204,9 @@ fn racks_in_the_first_and_last_layer_get_their_windows() {
     let input = vec![0.25_f32; frames * 2];
     let mut output = vec![0.0_f32; frames * 2];
     let mut accepted = [0_u32; 2];
-    let mut best_window = [Duration::ZERO; 2];
     for _ in 0..12 {
         let deadline = schedule.next_block_start() + schedule.period_ticks();
-        let report = schedule.run_block(
+        schedule.run_block(
             &mut inserts,
             &placements,
             &input,
@@ -215,7 +214,7 @@ fn racks_in_the_first_and_last_layer_get_their_windows() {
             &mut output,
             |index, outcome, _| accepted[index] += u32::from(outcome.timing.is_some()),
         );
-        for (index, (insert, placement)) in inserts.iter().zip(placements).enumerate() {
+        for (insert, placement) in inserts.iter().zip(placements) {
             let live = insert.lane().live().expect("a live request");
             let metadata = &insert
                 .lane()
@@ -226,36 +225,18 @@ fn racks_in_the_first_and_last_layer_get_their_windows() {
                 .slot(live.slot_index)
                 .expect("slot")
                 .metadata;
-            if report.overrun == 0 {
-                assert_eq!(metadata.deadline_tick(), Some(deadline));
-            }
+            assert_eq!(metadata.deadline_tick(), Some(deadline));
             let window = clock.ticks_to_duration(u64::from(metadata.deadline_offset_ticks));
             let expected = placement.window_of(period);
             assert!(
-                window <= expected,
-                "window {window:?} exceeded expected {expected:?}"
+                window <= expected && window + Duration::from_millis(2) > expected,
+                "window {window:?}, expected about {expected:?}"
             );
-            best_window[index] = best_window[index].max(window);
         }
         for control in &mut controls {
             control.service().expect("control plane");
         }
     }
-    for (window, placement) in best_window.into_iter().zip(placements) {
-        let expected = placement.window_of(period);
-        // Virtualized macOS CI runners coalesce `std::thread::sleep` by ~8-12 ms; verify each
-        // layer stays within its placement budget and distinct from the other layer.
-        assert!(
-            window + Duration::from_millis(15) > expected,
-            "best window {window:?} across 12 blocks missed expected {expected:?}"
-        );
-    }
-    assert!(
-        best_window[0] > best_window[1] + Duration::from_millis(15),
-        "first layer window {:?} should clearly exceed last layer window {:?}",
-        best_window[0],
-        best_window[1]
-    );
     assert_eq!(
         accepted,
         [11, 11],
