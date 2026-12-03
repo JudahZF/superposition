@@ -309,7 +309,7 @@ impl Connection {
     fn send(&mut self, message: &ClientMessage) -> Result<(), String> {
         message
             .write_to(&mut self.writer)
-            .map_err(|error| format!("cannot reach the window streamer: {error}"))
+            .map_err(|error| format!("cannot send to the window streamer: {error}"))
     }
 }
 
