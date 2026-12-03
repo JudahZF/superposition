@@ -14,7 +14,7 @@ class SuperpositionStore {
   constructor() {
     if (typeof window !== "undefined") {
       spMeterBus.startDemo(
-        this.state.racks.map((r) => r.id),
+        () => this.state.racks.map((r) => r.id),
         (id) => {
           const r = this.state.racks.find((x) => x.id === id);
           return {
@@ -112,15 +112,23 @@ class SuperpositionStore {
           ? r
           : {
               ...r,
-              slots: r.slots.map((sl, i) =>
-                sl && i === slotIndex
-                  ? {
-                      ...sl,
-                      editorOpen: !sl.editorOpen,
-                      state: !sl.editorOpen ? "editor-open" : sl.bypassed ? "bypassed" : "ready",
-                    }
-                  : sl
-              ),
+              slots: r.slots.map((sl, i) => {
+                if (!sl || i !== slotIndex) return sl;
+                const nextOpen = !sl.editorOpen;
+                const healthyState =
+                  sl.state === "ready" || sl.state === "bypassed" || sl.state === "editor-open";
+                return {
+                  ...sl,
+                  editorOpen: nextOpen,
+                  state: !healthyState
+                    ? sl.state
+                    : nextOpen
+                      ? "editor-open"
+                      : sl.bypassed
+                        ? "bypassed"
+                        : "ready",
+                };
+              }),
             }
       ),
     }));
@@ -151,11 +159,15 @@ class SuperpositionStore {
   setRackGain(rackId: string, gainDb: number): void {
     const clamped = !Number.isFinite(gainDb) || gainDb <= -60 ? -Infinity : Math.max(-60, Math.min(12, gainDb));
     this.liveGains.delete(rackId);
-    this.update((s) => ({
-      ...s,
-      dirty: true,
-      racks: s.racks.map((r) => (r.id === rackId ? { ...r, gainDb: clamped } : r)),
-    }));
+    this.update((s) => {
+      const target = s.racks.find((r) => r.id === rackId);
+      if (!target || Object.is(target.gainDb, clamped)) return s;
+      return {
+        ...s,
+        dirty: true,
+        racks: s.racks.map((r) => (r.id === rackId ? { ...r, gainDb: clamped } : r)),
+      };
+    });
   }
 
   toggleRackMute(rackId: string): void {
@@ -297,11 +309,68 @@ class SuperpositionStore {
     }));
   }
 
+  private invokeTauri<T>(command: string, args?: Record<string, unknown>): Promise<T> | null {
+    if (typeof window === "undefined") return null;
+    const internals = (
+      window as Window & {
+        __TAURI_INTERNALS__?: {
+          invoke?: <R>(cmd: string, payload?: Record<string, unknown>) => Promise<R>;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    if (typeof internals?.invoke !== "function") return null;
+    return internals.invoke<T>(command, args);
+  }
+
   saveSession(): void {
+    const ipc = this.invokeTauri<void>("save_session");
+    if (ipc) {
+      this.update((s) => ({ ...s, statusMessage: `Saving ${s.sessionName}…` }));
+      void ipc
+        .then(() => {
+          this.update((s) => ({
+            ...s,
+            dirty: false,
+            statusMessage: `Saved ${s.sessionName}`,
+          }));
+        })
+        .catch((err: unknown) => {
+          this.update((s) => ({
+            ...s,
+            statusMessage: `Save failed: ${String(err)}`,
+          }));
+        });
+      return;
+    }
     this.update((s) => ({
       ...s,
       dirty: false,
       statusMessage: `Saved ${s.sessionName}`,
+    }));
+  }
+
+  rescanPlugins(): void {
+    const ipc = this.invokeTauri<number>("scan_plugins");
+    if (ipc) {
+      this.update((s) => ({ ...s, statusMessage: "Scanning VST3 plug-in bundles…" }));
+      void ipc
+        .then((count) => {
+          this.update((s) => ({
+            ...s,
+            statusMessage: `Scanned plug-ins (${count} in catalog)`,
+          }));
+        })
+        .catch((err: unknown) => {
+          this.update((s) => ({
+            ...s,
+            statusMessage: `Plug-in scan failed: ${String(err)}`,
+          }));
+        });
+      return;
+    }
+    this.update((s) => ({
+      ...s,
+      statusMessage: `Plug-in catalog up to date (${s.catalog.length} bundles)`,
     }));
   }
 

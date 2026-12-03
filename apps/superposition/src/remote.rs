@@ -1,9 +1,9 @@
 //! Remote operation: `--serve` serves the Superposition web UI and engine status
-//! over HTTP without opening a local window; `--connect` opens the Tauri 3 + CEF
-//! window pointed at a served engine.
+//! over loopback HTTP without opening a local window; `--connect` opens the
+//! Tauri 3 + CEF window pointed at a served engine.
 //!
 //! ```text
-//! superposition --serve [--bind ADDR] [--name NAME]
+//! superposition --serve [--bind 127.0.0.1:PORT] [--name NAME] [--web DIR]
 //! superposition --connect HOST[:PORT]
 //! ```
 
@@ -15,17 +15,20 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use sp_session::SessionController;
+use tauri::Manager as _;
 
 use crate::{ProductRuntime, default_application_support, default_session_root};
 
 /// Default HTTP port for `--serve` and `--connect`.
 pub(crate) const DEFAULT_PORT: u16 = 48_220;
+
+const MAX_CONCURRENT_HTTP_CLIENTS: usize = 32;
 
 /// Whether these arguments select a remote mode.
 pub(crate) fn is_remote(arguments: &[String]) -> bool {
@@ -55,12 +58,14 @@ fn host_name() -> String {
 struct ServeOptions {
     bind: SocketAddr,
     name: String,
+    web_dir: Option<PathBuf>,
 }
 
 impl ServeOptions {
     fn parse(arguments: &[String]) -> Result<Self, String> {
-        let mut bind = SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT));
+        let mut bind = SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT));
         let mut name = host_name();
+        let mut web_dir = None;
         let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
             match argument.as_str() {
@@ -74,14 +79,67 @@ impl ServeOptions {
                 "--name" => {
                     name.clone_from(arguments.next().ok_or("--name needs a value")?);
                 }
+                "--web" => {
+                    web_dir = Some(PathBuf::from(
+                        arguments.next().ok_or("--web needs a directory path")?,
+                    ));
+                }
                 "--pair" => {
-                    // Accepted for CLI compatibility while web auth is managed at the transport layer.
+                    return Err(
+                        "--pair is unavailable until TLS and pairing authentication are restored \
+                         for the web transport; bind loopback and tunnel over SSH or TLS"
+                            .to_owned(),
+                    );
                 }
                 other => return Err(format!("unknown --serve option `{other}`")),
             }
         }
-        Ok(Self { bind, name })
+        if !bind.ip().is_loopback() {
+            return Err(format!(
+                "refusing to bind unauthenticated HTTP on non-loopback address {bind}; \
+                 bind a loopback address (e.g. 127.0.0.1:{DEFAULT_PORT}) and forward over SSH or a TLS reverse proxy"
+            ));
+        }
+        Ok(Self {
+            bind,
+            name,
+            web_dir,
+        })
     }
+}
+
+fn resolve_web_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = explicit {
+        candidates.push(dir.to_path_buf());
+    } else {
+        if let Some(env_dir) = std::env::var_os("SUPERPOSITION_WEB_DIR") {
+            candidates.push(PathBuf::from(env_dir));
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            candidates.push(exe_dir.join("web"));
+            candidates.push(exe_dir.join("../Resources/web"));
+            candidates.push(exe_dir.join("../share/superposition/web"));
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("web/dist"));
+        }
+    }
+    for candidate in &candidates {
+        if candidate.join("index.html").is_file() {
+            return Ok(candidate.clone());
+        }
+    }
+    let searched = candidates
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "cannot find built web UI (index.html); pass `--web DIR` or set SUPERPOSITION_WEB_DIR (searched: {searched})"
+    ))
 }
 
 fn content_type(name: &str) -> Option<&'static str> {
@@ -149,7 +207,9 @@ fn handle_http(
     files: &HashMap<String, (&'static str, Vec<u8>)>,
     status_json: &[u8],
 ) {
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let mut buf = [0_u8; 4096];
     let Ok(read) = stream.read(&mut buf) else {
         return;
@@ -186,7 +246,11 @@ fn handle_http(
 }
 
 fn serve(arguments: &[String]) -> Result<(), String> {
-    let ServeOptions { bind, name } = ServeOptions::parse(arguments)?;
+    let ServeOptions {
+        bind,
+        name,
+        web_dir,
+    } = ServeOptions::parse(arguments)?;
     let controller = SessionController::open(default_session_root())
         .map_err(|error| format!("cannot open the session: {error}"))?;
     let mut runtime = ProductRuntime::open(default_application_support());
@@ -194,8 +258,8 @@ fn serve(arguments: &[String]) -> Result<(), String> {
     if let Ok(product) = runtime.as_mut() {
         product.stream_editors();
     }
-    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/dist");
-    let files = load_web_files(&web_dir)?;
+    let resolved_web_dir = resolve_web_dir(web_dir.as_deref())?;
+    let files = Arc::new(load_web_files(&resolved_web_dir)?);
     let listener = TcpListener::bind(bind)
         .map_err(|error| format!("cannot bind remote server on {bind}: {error}"))?;
     listener
@@ -206,12 +270,14 @@ fn serve(arguments: &[String]) -> Result<(), String> {
         .map_err(|error| format!("cannot inspect bound address: {error}"))?;
     println!("Superposition `{name}` serving web UI on http://{addr}/");
 
-    let status_json = serde_json::to_vec(&serde_json::json!({
-        "name": name,
-        "racks": controller.document().model.racks.len(),
-        "dirty": controller.is_dirty(),
-    }))
-    .unwrap_or_else(|_| b"{}".to_vec());
+    let status_json = Arc::new(
+        serde_json::to_vec(&serde_json::json!({
+            "name": name,
+            "racks": controller.document().model.racks.len(),
+            "dirty": controller.is_dirty(),
+        }))
+        .unwrap_or_else(|_| b"{}".to_vec()),
+    );
 
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
@@ -219,12 +285,28 @@ fn serve(arguments: &[String]) -> Result<(), String> {
             .map_err(|error| format!("cannot handle signals: {error}"))?;
     }
 
+    let active_clients = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Relaxed) {
         if let Ok(product) = runtime.as_mut() {
             product.poll();
         }
         match listener.accept() {
-            Ok((stream, _)) => handle_http(stream, &files, &status_json),
+            Ok((stream, _)) => {
+                if active_clients.fetch_add(1, Ordering::Relaxed) >= MAX_CONCURRENT_HTTP_CLIENTS {
+                    active_clients.fetch_sub(1, Ordering::Relaxed);
+                    drop(stream);
+                    continue;
+                }
+                let files = Arc::clone(&files);
+                let status_json = Arc::clone(&status_json);
+                let active = Arc::clone(&active_clients);
+                let _ = std::thread::Builder::new()
+                    .name("sp-http-client".to_owned())
+                    .spawn(move || {
+                        handle_http(stream, &files, &status_json);
+                        active.fetch_sub(1, Ordering::Relaxed);
+                    });
+            }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(16));
             }
@@ -234,6 +316,19 @@ fn serve(arguments: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn is_loopback_host(url: &tauri::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn connect(arguments: &[String]) -> Result<(), String> {
     let target = arguments
         .first()
@@ -241,22 +336,36 @@ fn connect(arguments: &[String]) -> Result<(), String> {
     let url = if target.starts_with("http://") || target.starts_with("https://") {
         target.clone()
     } else if target.contains(':') && !target.ends_with(']') {
-        format!("http://{target}/")
+        format!("https://{target}/")
     } else {
-        format!("http://{target}:{DEFAULT_PORT}/")
+        format!("https://{target}:{DEFAULT_PORT}/")
     };
     let parsed: tauri::Url = url
         .parse()
         .map_err(|error| format!("invalid remote URL `{url}`: {error}"))?;
+    if parsed.scheme() == "http" && !is_loopback_host(&parsed) {
+        return Err(format!(
+            "refusing plaintext http:// connection to non-loopback host `{parsed}`; use https:// or tunnel via localhost"
+        ));
+    }
     let title = format!("Superposition — {target}");
     tauri::Builder::default()
         .runtime(tauri_runtime_cef::Cef::default())
         .setup(move |app| {
-            tauri::WebviewWindowBuilder::new(app, "remote", tauri::WebviewUrl::External(parsed))
+            if let Some(main_window) = app.get_webview_window("main") {
+                main_window.set_title(&title)?;
+                main_window.navigate(parsed)?;
+            } else {
+                tauri::WebviewWindowBuilder::new(
+                    app,
+                    "remote",
+                    tauri::WebviewUrl::External(parsed),
+                )
                 .title(title)
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(960.0, 640.0)
                 .build()?;
+            }
             Ok(())
         })
         .run(tauri::generate_context!())

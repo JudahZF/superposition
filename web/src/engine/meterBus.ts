@@ -122,7 +122,10 @@ class SpMeterBus {
     };
   }
 
-  startDemo(rackIds: string[], getRackState: (id: string) => { muted: boolean; gainDb: number; online: boolean }): void {
+  startDemo(
+    getRackIds: () => string[],
+    getRackState: (id: string) => { muted: boolean; gainDb: number; online: boolean }
+  ): void {
     if (this.demoTimer !== null) return;
     let phase = 0;
     let loadTick = 0;
@@ -131,6 +134,7 @@ class SpMeterBus {
       if (typeof document !== "undefined" && document.hidden) return;
       phase += 0.16;
       loadTick++;
+      const rackIds = getRackIds();
       let anyOnline = false;
       for (let i = 0; i < rackIds.length; i++) {
         const id = rackIds[i];

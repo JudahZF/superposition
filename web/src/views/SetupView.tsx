@@ -49,7 +49,7 @@ export function SetupView() {
           <div className="max-w-[760px] rounded-[10px] border border-hairline bg-surface p-4 flex flex-col gap-2">
             <div className="flex items-center justify-between">
               <h2 className="text-[13px] font-semibold text-ink">Scanned VST3 Plug-ins ({catalog.length})</h2>
-              <Button size="sm" variant="primary" onClick={() => spStore.saveSession()}>
+              <Button size="sm" variant="primary" onClick={() => spStore.rescanPlugins()}>
                 Rescan bundles
               </Button>
             </div>

@@ -82,6 +82,7 @@ const OverviewStrip = React.memo(function OverviewStrip({
               <button
                 key={i}
                 type="button"
+                aria-label={`Add plug-in to slot ${i + 1}`}
                 onClick={(e) => {
                   e.stopPropagation();
                   spStore.setOverlay({ kind: "plugin-picker", rackId: rack.id, slotIndex: i });
@@ -153,6 +154,7 @@ const OverviewStrip = React.memo(function OverviewStrip({
         <RackMeter rackId={rack.id} mode="in-lr" className="pb-4" />
         <RackFader
           rackId={rack.id}
+          rackName={rack.name}
           gainDb={rack.gainDb}
           muted={rack.muted}
           onDragLive={(db) => spStore.setRackGainLive(rack.id, db)}

@@ -165,6 +165,7 @@ export const RackMeter = React.memo(function RackMeter({
  */
 export const RackFader = React.memo(function RackFader({
   rackId,
+  rackName,
   gainDb,
   muted,
   showScale = false,
@@ -172,6 +173,7 @@ export const RackFader = React.memo(function RackFader({
   onCommit,
 }: {
   rackId: string;
+  rackName?: string;
   gainDb: number;
   muted: boolean;
   showScale?: boolean;
@@ -184,13 +186,16 @@ export const RackFader = React.memo(function RackFader({
   const labelRef = React.useRef<HTMLSpanElement>(null);
   const travelRef = React.useRef(200);
   const gainDbRef = React.useRef(gainDb);
-  gainDbRef.current = gainDb;
   const onCommitRef = React.useRef(onCommit);
-  onCommitRef.current = onCommit;
+  React.useLayoutEffect(() => {
+    gainDbRef.current = gainDb;
+    onCommitRef.current = onCommit;
+  });
   const dragRef = React.useRef<{
     pointerId: number;
     startY: number;
     startPos: number;
+    startDb: number;
     fine: number;
     lastDb: number;
     h: number;
@@ -228,6 +233,7 @@ export const RackFader = React.memo(function RackFader({
     const el = trackRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
+      if (e.deltaY === 0) return;
       e.preventDefault();
       const step = e.shiftKey ? 0.2 : 1.0;
       const cur = gainDbRef.current;
@@ -251,6 +257,7 @@ export const RackFader = React.memo(function RackFader({
       pointerId: e.pointerId,
       startY: e.clientY,
       startPos: faderDbToPos(gainDb),
+      startDb: gainDb,
       fine: e.shiftKey ? 0.2 : 1,
       lastDb: gainDb,
       h: travel,
@@ -285,7 +292,9 @@ export const RackFader = React.memo(function RackFader({
     } catch {
       // ignore
     }
-    d.onCommit(d.lastDb);
+    if (!Object.is(d.lastDb, d.startDb)) {
+      d.onCommit(d.lastDb);
+    }
     // Snap visual to the currently displayed rack's gain in case the user switched racks mid-drag
     apply(gainDbRef.current);
   };
@@ -315,10 +324,12 @@ export const RackFader = React.memo(function RackFader({
           ref={trackRef}
           role="slider"
           tabIndex={0}
-          aria-label={`Gain ${rackId}`}
+          aria-orientation="vertical"
+          aria-label={`Gain ${rackName ?? rackId}`}
           aria-valuemin={-60}
           aria-valuemax={12}
           aria-valuenow={Number.isFinite(gainDb) ? Math.round(gainDb * 10) / 10 : -60}
+          aria-valuetext={formatDb(gainDb)}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerEnd}

@@ -183,7 +183,13 @@ export function RackView() {
                   </div>
                   <StateDot
                     state={sl.state}
-                    label={sl.editorOpen ? "Editor open" : `${sl.bypassed ? "Bypassed" : "Ready"} · ${sl.previewAge}`}
+                    label={
+                      sl.state === "ready" || sl.state === "bypassed" || sl.state === "editor-open"
+                        ? sl.editorOpen
+                          ? "Editor open"
+                          : `${sl.bypassed ? "Bypassed" : "Ready"} · ${sl.previewAge}`
+                        : undefined
+                    }
                   />
                 </div>
               </button>
@@ -301,6 +307,7 @@ export function RackView() {
           <RackMeter rackId={rack.id} mode="lr-only" className="pb-4" />
           <RackFader
             rackId={rack.id}
+            rackName={rack.name}
             gainDb={rack.gainDb}
             muted={rack.muted}
             showScale

@@ -6,7 +6,13 @@
     reason = "Tauri #[tauri::command] extractors require State<'_, T> by value"
 )]
 
-use std::sync::Mutex;
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use serde::Serialize;
 use sp_session::SessionController;
@@ -15,7 +21,7 @@ use crate::ProductRuntime;
 
 struct DesktopState {
     controller: Mutex<SessionController>,
-    runtime: Mutex<Result<ProductRuntime, String>>,
+    runtime: Arc<Mutex<Result<ProductRuntime, String>>>,
     recovery_offered: bool,
 }
 
@@ -105,12 +111,30 @@ pub(crate) fn run(
     recovery_offered: bool,
     runtime: Result<ProductRuntime, String>,
 ) -> Result<(), String> {
+    let runtime = Arc::new(Mutex::new(runtime));
+    let stop = Arc::new(AtomicBool::new(false));
+    let poller_runtime = Arc::clone(&runtime);
+    let poller_stop = Arc::clone(&stop);
+    let poller = std::thread::Builder::new()
+        .name("sp-runtime-poll".to_owned())
+        .spawn(move || {
+            while !poller_stop.load(Ordering::Relaxed) {
+                if let Ok(mut guard) = poller_runtime.lock()
+                    && let Ok(product) = guard.as_mut()
+                {
+                    product.poll();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+        .map_err(|error| format!("cannot start runtime poll thread: {error}"))?;
+
     let state = DesktopState {
         controller: Mutex::new(controller),
-        runtime: Mutex::new(runtime),
+        runtime,
         recovery_offered,
     };
-    tauri::Builder::default()
+    let result = tauri::Builder::default()
         .runtime(tauri_runtime_cef::Cef::default())
         .manage(state)
         .invoke_handler(tauri::generate_handler![
@@ -119,5 +143,9 @@ pub(crate) fn run(
             scan_plugins,
         ])
         .run(tauri::generate_context!())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = poller.join();
+    result
 }

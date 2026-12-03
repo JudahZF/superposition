@@ -4353,7 +4353,7 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     let session_root = default_session_root();
-    let controller = match SessionController::open(&session_root) {
+    let mut controller = match SessionController::open(&session_root) {
         Ok(controller) => controller,
         Err(error) => {
             eprintln!("Superposition: cannot open session: {error}");
@@ -4365,6 +4365,7 @@ fn main() -> std::process::ExitCode {
         if let Some(settings) = &controller.document().model.audio_settings {
             runtime.set_sample_rate(settings.sample_rate_hz);
         }
+        runtime.rebind_session(&mut controller.document_mut().model);
         runtime
     });
     match desktop::run(controller, recovery_offered, runtime) {
