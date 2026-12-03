@@ -16,6 +16,7 @@ import {
   type TunnelSettings,
 } from "@/engine/hostApi";
 import { spMeterBus } from "@/engine/meterBus";
+import { syncStreamedWindows } from "@/engine/windowStream";
 import type {
   ActionResult,
   SetupTab,
@@ -273,6 +274,9 @@ export class SuperpositionStore {
       const meters = await this.transport("meters", {});
       if (this.disposed) return;
       spMeterBus.pushHostMeters(meters);
+      void syncStreamedWindows(meters.windowsVersion, async () =>
+        (await this.transport("window.list", {})).windows,
+      ).catch(() => undefined);
       if (meters.revision !== this.lastRevision) {
         await this.refreshSnapshot();
       }

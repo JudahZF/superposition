@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { RackFader, RackMeter } from "@/components/RackWidgets";
+import { useDockedWindow, WindowGroup } from "@/components/StreamedWindows";
 import { Button, StateDot, Toggle, type SlotStateTone } from "@/components/ui/primitives";
 import type { SlotView } from "@/engine/hostApi";
 import { useSpState, useSpStore } from "@/engine/store";
@@ -52,6 +53,7 @@ export function RackView() {
   const hotPlugins = snapshot?.hotPlugins ?? [];
   const rack = racks.find((r) => r.id === selectedRackId) ?? racks[0] ?? null;
   const activeSlot = rack?.slots[selectedSlotIndex] ?? null;
+  const docked = useDockedWindow();
   const loadedCount = rack ? rack.slots.length : 0;
   const disabled = syncState !== "ready" || mode === "demo";
 
@@ -368,6 +370,27 @@ export function RackView() {
               </div>
             </div>
 
+            {docked ? (
+              <div data-testid="sp-editor-stage" className="flex-1 min-h-0 bg-base flex flex-col">
+                <div className="h-9 shrink-0 px-3 flex items-center justify-between gap-2 border-b border-hairline">
+                  <span className="text-[12px] text-ink truncate">
+                    <strong className="font-semibold">{activeSlot.name}</strong>
+                    <span className="text-ink-dim"> · {activeSlot.vendor}</span>
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={disabled}
+                    onClick={() => void store.closeEditor(rack.id, activeSlot.id)}
+                  >
+                    Close Editor
+                  </Button>
+                </div>
+                <div className="flex-1 min-h-0 overflow-auto p-4 flex">
+                  <WindowGroup root={docked} className="m-auto" />
+                </div>
+              </div>
+            ) : (
             <div
               data-testid="sp-editor-stage"
               className="flex-1 min-h-0 bg-base p-6 flex items-center justify-center overflow-y-auto"
@@ -428,7 +451,7 @@ export function RackView() {
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-hairline">
                   <span className="text-[11px] text-ink-dim">
-                    Plug-in editors open as native windows on the host.
+                    The editor shows here, or as its own window on macOS.
                   </span>
                   <div className="flex items-center gap-2">
                     {rack.restartFailed && !disabled && (
@@ -467,6 +490,7 @@ export function RackView() {
                 </div>
               </div>
             </div>
+            )}
           </>
         ) : (
           <div className="flex-1 flex flex-col items-center justify-center gap-3 text-ink-dim">

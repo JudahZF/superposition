@@ -11,6 +11,7 @@
  * `--connect` window from the serving engine's `GET /window/<id>/frame`.
  */
 
+import { useSyncExternalStore } from "react";
 import { hostCall } from "./hostApi";
 
 /** `popup`: a menu, tooltip or drop-down; place it at its offset from `parentId`. */
@@ -153,4 +154,55 @@ export function windowInputSender(windowId: number): (event: WindowInputEvent) =
     }
     if (!sending) void drain();
   };
+}
+
+/**
+ * The open streamed windows, kept outside the main store: versions move on every draw, and only
+ * the components that show windows should re-render for that.
+ */
+let windows: readonly StreamedWindowInfo[] = [];
+let syncedVersion: number | undefined;
+let listing = false;
+const listeners = new Set<() => void>();
+
+/**
+ * Refreshes the window list when the engine's `windowsVersion` has moved. Called from the meter
+ * poll, so a failed refresh is retried on the next tick.
+ */
+export async function syncStreamedWindows(
+  windowsVersion: number,
+  list: () => Promise<StreamedWindowInfo[]> = listWindows,
+): Promise<void> {
+  if (listing || windowsVersion === syncedVersion) return;
+  listing = true;
+  try {
+    windows = await list();
+    syncedVersion = windowsVersion;
+    for (const listener of listeners) listener();
+  } finally {
+    listing = false;
+  }
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+export function useStreamedWindows(): readonly StreamedWindowInfo[] {
+  return useSyncExternalStore(subscribe, () => windows);
+}
+
+/** The top-level window a popup belongs to, following `parentId` up the chain. */
+export function rootWindow(
+  window: StreamedWindowInfo,
+  all: readonly StreamedWindowInfo[],
+): StreamedWindowInfo {
+  let current = window;
+  for (let depth = 0; current.parentId !== null && depth < all.length; depth += 1) {
+    const parent = all.find((candidate) => candidate.id === current.parentId);
+    if (!parent) break;
+    current = parent;
+  }
+  return current;
 }

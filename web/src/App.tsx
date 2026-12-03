@@ -1,5 +1,6 @@
 import * as React from "react";
 import { SpOverlays } from "@/components/Overlays";
+import { FloatingWindows } from "@/components/StreamedWindows";
 import { FaultBanner, RecoveryBanner, SceneBar, TopBar } from "@/components/TopBarAndSceneBar";
 import { useSpState, useSpStore } from "@/engine/store";
 import { OverviewView } from "@/views/OverviewView";
@@ -82,6 +83,7 @@ export function App() {
         {screen === "setup" && <SetupView />}
       </main>
       <SceneBar />
+      <FloatingWindows />
       <SpOverlays />
     </div>
   );
