@@ -107,6 +107,8 @@
             cups
             libdrm
             mesa
+            libgbm
+            udev
             expat
             libxkbcommon
             wayland
