@@ -251,7 +251,8 @@ class SuperpositionStore {
               slots: r.slots.map((sl, i) =>
                 i === slotIndex
                   ? {
-                      id: `slot-${Date.now()}`,
+                      id: `slot-${Date.now()}-${slotIndex}`,
+                      pluginUniqueId: plugin.id,
                       name: plugin.name,
                       vendor: plugin.vendor,
                       platform: plugin.platform,
