@@ -1,5 +1,6 @@
-//! Remote operation: `--serve` runs the engine without a window and serves the web UI and the
-//! host API (`POST /api/call`) over loopback HTTP; `--connect` opens an unprivileged Tauri 3 +
+//! Remote operation: `--serve` runs the engine without a window and serves the web UI, the
+//! host API (`POST /api/call`), and streamed window frames (`GET /window/<id>/frame`) over
+//! loopback HTTP; `--connect` opens an unprivileged Tauri 3 +
 //! CEF window on a served engine, whose UI then calls that API over HTTP.
 //!
 //! ```text
@@ -24,7 +25,7 @@ use sp_session::SessionController;
 
 use crate::{
     ProductRuntime, default_application_support, default_session_root,
-    host::{self, HostHandle},
+    host::{self, FrameResponse, HostHandle, WindowStream},
 };
 
 /// Default HTTP port for `--serve` and `--connect`.
@@ -211,6 +212,7 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 struct HttpRequest {
     method: String,
     path: String,
+    query: Option<String>,
     /// Lower-case names.
     headers: Vec<(String, String)>,
     body: Vec<u8>,
@@ -242,7 +244,11 @@ fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     let mut lines = head.split("\r\n");
     let mut request_line = lines.next()?.split_whitespace();
     let method = request_line.next()?.to_owned();
-    let path = request_line.next()?.split('?').next()?.to_owned();
+    let target = request_line.next()?;
+    let (path, query) = target
+        .split_once('?')
+        .map_or((target, None), |(path, query)| (path, Some(query)));
+    let (path, query) = (path.to_owned(), query.map(str::to_owned));
     let headers: Vec<(String, String)> = lines
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
@@ -261,6 +267,7 @@ fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     Some(HttpRequest {
         method,
         path,
+        query,
         headers,
         body,
     })
@@ -278,20 +285,38 @@ fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8]) {
 const JSON: &str = "application/json; charset=utf-8";
 const TEXT: &str = "text/plain; charset=utf-8";
 
-/// Whether a call may operate the host: a JSON body, so a cross-site page cannot send it
-/// without a CORS preflight (which this server never grants), and a loopback `Host`, so DNS
-/// rebinding cannot reach it. A TLS reverse proxy must forward with a loopback `Host`.
-fn call_allowed(request: &HttpRequest) -> bool {
-    let json = request
-        .header("content-type")
-        .is_some_and(|kind| kind.starts_with("application/json"));
+/// Whether the request names a loopback `Host`, so DNS rebinding cannot reach the host API or
+/// window pixels. A TLS reverse proxy must forward with a loopback `Host`.
+fn loopback_host(request: &HttpRequest) -> bool {
     let host = request.header("host").unwrap_or_default();
     let host_name = if host.starts_with('[') {
         host.split_once(']').map_or(host, |(name, _)| name)
     } else {
         host.rsplit_once(':').map_or(host, |(name, _)| name)
     };
-    json && is_loopback_host_str(host_name)
+    is_loopback_host_str(host_name)
+}
+
+/// Whether a call may operate the host: a JSON body, so a cross-site page cannot send it
+/// without a CORS preflight (which this server never grants), and a [`loopback_host`].
+fn call_allowed(request: &HttpRequest) -> bool {
+    request
+        .header("content-type")
+        .is_some_and(|kind| kind.starts_with("application/json"))
+        && loopback_host(request)
+}
+
+/// `GET /window/<id>/frame[?have=<version>]`: see [`WindowStream::frame`]. Without CORS
+/// headers, only same-origin pages can read the pixels.
+fn window_frame(windows: Option<&WindowStream>, request: &HttpRequest) -> (&'static str, Vec<u8>) {
+    let response = windows.map_or(FrameResponse::NotFound, |windows| {
+        windows.frame(&request.path, request.query.as_deref())
+    });
+    match response {
+        FrameResponse::Pixels(body) => ("200 OK", body),
+        FrameResponse::Unchanged => ("204 No Content", Vec::new()),
+        FrameResponse::NotFound => ("404 Not Found", Vec::new()),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -336,6 +361,7 @@ fn handle_http(
     files: &HashMap<String, (&'static str, Vec<u8>)>,
     name: &str,
     host: &HostHandle,
+    windows: Option<&WindowStream>,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -350,6 +376,14 @@ fn handle_http(
             respond(&mut stream, status, JSON, &body);
         }
         ("POST", "/api/call") => respond(&mut stream, "403 Forbidden", TEXT, b"forbidden\n"),
+        ("GET", path) if path.starts_with("/window/") => {
+            if loopback_host(&request) {
+                let (status, body) = window_frame(windows, &request);
+                respond(&mut stream, status, "application/octet-stream", &body);
+            } else {
+                respond(&mut stream, "403 Forbidden", TEXT, b"forbidden\n");
+            }
+        }
         ("GET", "/api/status") => {
             respond(&mut stream, "200 OK", JSON, &status_json(name, host));
         }
@@ -399,6 +433,7 @@ fn serve(arguments: &[String]) -> Result<(), String> {
         ProductRuntime::open(default_application_support()),
     )?;
     let host = host_thread.handle();
+    let windows = host_thread.windows();
     let name: Arc<str> = name.into();
     println!("Superposition `{name}` serving web UI on http://{addr}/");
 
@@ -417,11 +452,12 @@ fn serve(arguments: &[String]) -> Result<(), String> {
                 let files = Arc::clone(&files);
                 let name = Arc::clone(&name);
                 let host = host.clone();
+                let windows = windows.clone();
                 let active = Arc::clone(&active_clients);
                 let spawn_result = std::thread::Builder::new()
                     .name("sp-http-client".to_owned())
                     .spawn(move || {
-                        handle_http(stream, &files, &name, &host);
+                        handle_http(stream, &files, &name, &host, windows.as_ref());
                         active.fetch_sub(1, Ordering::Relaxed);
                     });
                 if spawn_result.is_err() {

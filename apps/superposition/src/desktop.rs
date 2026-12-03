@@ -1,6 +1,7 @@
 //! Tauri 3 + Chromium (CEF) desktop shell hosting the Superposition web UI (`web/dist`). The
 //! UI reaches the host through one IPC command, `host_call`, which runs a
-//! [`crate::host`] API method.
+//! [`crate::host`] API method, and reads streamed window pixels from the `spwin` URI scheme
+//! (`/window/<id>/frame`; CEF serves it as `http://spwin.localhost`).
 
 #![allow(
     clippy::needless_pass_by_value,
@@ -9,10 +10,15 @@
 
 use sp_session::SessionController;
 
+use tauri::http::{self, HeaderValue, StatusCode, header};
+
 use crate::{
     ProductRuntime,
-    host::{self, HostHandle},
+    host::{self, FrameResponse, HostHandle, WindowStream},
 };
+
+/// The URI scheme that serves streamed window frames to the desktop UI.
+const WINDOW_SCHEME: &str = "spwin";
 
 /// Builds the Tauri application context once for the crate.
 ///
@@ -36,15 +42,48 @@ async fn host_call(
         .map_err(|error| format!("host call did not finish: {error}"))?
 }
 
+/// Answers `GET spwin://…/window/<id>/frame[?have=<version>]`. The scheme is a different origin
+/// from the app's own, so the response allows any origin; only this window's pages reach it.
+fn window_frame(
+    windows: Option<&WindowStream>,
+    request: &http::Request<Vec<u8>>,
+) -> http::Response<Vec<u8>> {
+    let response = windows.map_or(FrameResponse::NotFound, |windows| {
+        windows.frame(request.uri().path(), request.uri().query())
+    });
+    let (status, body) = match response {
+        FrameResponse::Pixels(body) => (StatusCode::OK, body),
+        FrameResponse::Unchanged => (StatusCode::NO_CONTENT, Vec::new()),
+        FrameResponse::NotFound => (StatusCode::NOT_FOUND, Vec::new()),
+    };
+    let mut response = http::Response::new(body);
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    response
+}
+
 /// Launches the Tauri 3 + Chromium (CEF) desktop window for Superposition.
 pub(crate) fn run(
     controller: SessionController,
     runtime: Result<ProductRuntime, String>,
 ) -> Result<(), String> {
     let host_thread = host::spawn(controller, runtime)?;
+    let windows = host_thread.windows();
     let app = tauri::Builder::default()
         .runtime(tauri_runtime_cef::Cef::default())
         .manage(host_thread.handle())
+        .register_uri_scheme_protocol(WINDOW_SCHEME, move |_context, request| {
+            window_frame(windows.as_ref(), &request)
+        })
         .setup(|app| {
             tauri::WebviewWindowBuilder::new(
                 app,
