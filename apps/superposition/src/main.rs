@@ -5,7 +5,7 @@
 
 #![allow(
     dead_code,
-    reason = "retained ProductRuntime / platform_audio / editor_display APIs for live Tauri IPC wiring"
+    reason = "editor-streaming hooks (Linux private display, macOS --serve) wait for a web stream viewer"
 )]
 
 mod desktop;
@@ -16,6 +16,7 @@ mod editor_display;
 #[cfg(audio_backend)]
 mod engine;
 mod headless;
+mod host;
 mod maintenance;
 #[cfg(test)]
 mod maintenance_tests;
@@ -4353,22 +4354,15 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     let session_root = default_session_root();
-    let mut controller = match SessionController::open(&session_root) {
+    let controller = match SessionController::open(&session_root) {
         Ok(controller) => controller,
         Err(error) => {
             eprintln!("Superposition: cannot open session: {error}");
             return std::process::ExitCode::FAILURE;
         }
     };
-    let recovery_offered = controller.recovery_offered();
-    let runtime = ProductRuntime::open(default_application_support()).map(|mut runtime| {
-        if let Some(settings) = &controller.document().model.audio_settings {
-            runtime.set_sample_rate(settings.sample_rate_hz);
-        }
-        runtime.rebind_session(&mut controller.document_mut().model);
-        runtime
-    });
-    match desktop::run(controller, recovery_offered, runtime) {
+    let runtime = ProductRuntime::open(default_application_support());
+    match desktop::run(controller, runtime) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Superposition: {error}");
