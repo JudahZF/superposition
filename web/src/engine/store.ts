@@ -297,6 +297,8 @@ class SuperpositionStore {
     this.update((s) => {
       if (s.racks.length >= SP_LAYOUT.MAX_RACKS) return s;
       const idx = s.racks.length + 1;
+      const chLeft = s.racks.length * 2 + 1;
+      const chRight = chLeft + 1;
       const id = `rack-${Date.now()}`;
       return {
         ...s,
@@ -311,8 +313,8 @@ class SuperpositionStore {
             id,
             index: idx,
             name: `Rack ${String(idx).padStart(2, "0")}`,
-            inputLabel: `In 1–2`,
-            outputLabel: `Out 1–2`,
+            inputLabel: `In ${chLeft}–${chRight}`,
+            outputLabel: `Out ${chLeft}–${chRight}`,
             routeWarning: false,
             gainDb: 0,
             muted: false,

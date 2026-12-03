@@ -18,7 +18,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sp_model::{
     ChannelLayout, Endpoint, EndpointId, GainDb, PhysicalChannels, PluginInstanceId, PluginSlot,
-    Rack, RackId, RackTopology, Session, Source, SourceId,
+    Rack, RackChannelRoute, RackId, RackTopology, Session, Source, SourceId,
 };
 use sp_session::SessionController;
 
@@ -153,6 +153,56 @@ fn format_rack_route_labels(model: &Session, rack: &Rack) -> (String, String) {
     (input, output)
 }
 
+fn next_unused_stereo_pair(used: &[bool; 64]) -> Result<PhysicalChannels, String> {
+    for left in (0_u8..63_u8).step_by(2) {
+        let right = left + 1;
+        if !used[usize::from(left)] && !used[usize::from(right)] {
+            return Ok(PhysicalChannels::Stereo { left, right });
+        }
+    }
+    Err("no free stereo audio channel pair available (all 64 channels in use)".to_owned())
+}
+
+fn mark_channels(used: &mut [bool; 64], channels: PhysicalChannels) {
+    match channels {
+        PhysicalChannels::Mono { channel } => {
+            if let Some(slot) = used.get_mut(usize::from(channel)) {
+                *slot = true;
+            }
+        }
+        PhysicalChannels::Stereo { left, right } => {
+            if let Some(slot) = used.get_mut(usize::from(left)) {
+                *slot = true;
+            }
+            if let Some(slot) = used.get_mut(usize::from(right)) {
+                *slot = true;
+            }
+        }
+    }
+}
+
+fn allocate_next_rack_route(model: &Session) -> Result<RackChannelRoute, String> {
+    let mut used_in = [false; 64];
+    let mut used_out = [false; 64];
+    for rack in &model.racks {
+        if let Some(route) = model.rack_routes.get(&rack.id) {
+            if let Some(input) = route.input {
+                mark_channels(&mut used_in, input);
+            }
+            mark_channels(&mut used_out, route.output);
+        } else {
+            // Racks without an explicit route default to the first stereo pair (0, 1).
+            let default_pair = PhysicalChannels::Stereo { left: 0, right: 1 };
+            mark_channels(&mut used_in, default_pair);
+            mark_channels(&mut used_out, default_pair);
+        }
+    }
+    Ok(RackChannelRoute {
+        input: Some(next_unused_stereo_pair(&used_in)?),
+        output: next_unused_stereo_pair(&used_out)?,
+    })
+}
+
 fn ensure_default_source_and_endpoint(model: &mut Session) -> (SourceId, EndpointId) {
     let source_id = if let Some(first) = model.sources.first() {
         first.id.clone()
@@ -234,9 +284,12 @@ fn apply_rack_updates(
             existing.slots = next_slots;
         } else {
             let (source_id, endpoint_id) = ensure_default_source_and_endpoint(&mut candidate);
+            let route = allocate_next_rack_route(&candidate)?;
             let next_slots = build_updated_slots(&[], &dto.slots, catalog)?;
+            let rack_id = RackId(dto.id.clone());
+            candidate.rack_routes.insert(rack_id.clone(), route);
             candidate.racks.push(Rack {
-                id: RackId(dto.id.clone()),
+                id: rack_id,
                 name: dto.name.clone(),
                 source_id,
                 endpoint_id,
@@ -455,31 +508,44 @@ mod tests {
         let catalog = vec![sample_catalog_plugin()];
         let updated = apply_rack_updates(
             &session,
-            &[RackSaveDto {
-                id: "rack-1".to_owned(),
-                name: "Lead Vox".to_owned(),
-                gain_db: -3.5,
-                muted: false,
-                bypassed: false,
-                slots: vec![SlotSaveDto {
-                    id: "slot-1".to_owned(),
-                    plugin_unique_id: "acme-pro-q".to_owned(),
-                    bypassed: true,
-                }],
-            }],
+            &[
+                RackSaveDto {
+                    id: "rack-1".to_owned(),
+                    name: "Lead Vox".to_owned(),
+                    gain_db: -3.5,
+                    muted: false,
+                    bypassed: false,
+                    slots: vec![SlotSaveDto {
+                        id: "slot-1".to_owned(),
+                        plugin_unique_id: "acme-pro-q".to_owned(),
+                        bypassed: true,
+                    }],
+                },
+                RackSaveDto {
+                    id: "rack-2".to_owned(),
+                    name: "Keys".to_owned(),
+                    gain_db: 0.0,
+                    muted: false,
+                    bypassed: false,
+                    slots: Vec::new(),
+                },
+            ],
             &catalog,
         )
-        .expect("new rack with valid catalog plugin should validate");
+        .expect("new racks with distinct routes and valid catalog plugin should validate");
 
         assert_eq!(updated.sources.len(), 1);
         assert_eq!(updated.endpoints.len(), 1);
-        assert_eq!(updated.racks.len(), 1);
+        assert_eq!(updated.racks.len(), 2);
         assert_eq!(updated.racks[0].slots.len(), 1);
         assert!(updated.racks[0].slots[0].bypassed);
 
-        let (in_label, out_label) = format_rack_route_labels(&updated, &updated.racks[0]);
-        assert_eq!(in_label, "In 1–2");
-        assert_eq!(out_label, "Out 1–2");
+        let (in_1, out_1) = format_rack_route_labels(&updated, &updated.racks[0]);
+        assert_eq!(in_1, "In 1–2");
+        assert_eq!(out_1, "Out 1–2");
+        let (in_2, out_2) = format_rack_route_labels(&updated, &updated.racks[1]);
+        assert_eq!(in_2, "In 3–4");
+        assert_eq!(out_2, "Out 3–4");
 
         let mut routed = updated;
         routed.rack_routes.insert(
