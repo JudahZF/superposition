@@ -91,14 +91,37 @@
             exec ${pkgs.zig}/bin/zig cc -target aarch64-macos "''${args[@]}"
           '';
           zigAr = pkgs.writeShellScript "zig-ar" ''exec ${pkgs.zig}/bin/zig ar "$@"'';
-          # Libraries that eframe, the X11 editor host and the streamer open at run time.
+          # Libraries that Tauri 3 + Chromium (CEF / GTK4), the X11 editor host and the streamer open at run time.
           runtimeLibs = with pkgs; [
+            gtk4
+            glib
+            cairo
+            pango
+            gdk-pixbuf
+            graphene
+            atk
+            at-spi2-atk
+            nss
+            nspr
+            dbus
+            cups
+            libdrm
+            mesa
+            libgbm
+            udev
+            expat
             libxkbcommon
             wayland
             libGL
             libx11
-            libxcursor
+            libxcomposite
+            libxdamage
+            libxext
+            libxfixes
             libxrandr
+            libxrender
+            libxtst
+            libxcursor
             libxi
             libxcb
             jack2
@@ -121,6 +144,8 @@
                     ++ lib.optionals linux [ "x86_64-pc-windows-gnu" ];
                 })
                 pkgs.pkg-config
+                pkgs.nodejs_22
+                pkgs.pnpm
                 # Verification tools `cargo xtask doctor` requires.
                 pkgs.cargo-nextest
                 pkgs.cargo-deny

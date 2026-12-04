@@ -10,6 +10,9 @@
 //! `cargo test -p sp-vst3 --features editor-window --test editor_capture_macos -- --ignored`.
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--list") {
+        return;
+    }
     let ignored = std::env::args().any(|arg| arg == "--ignored" || arg == "--include-ignored");
     if ignored {
         #[cfg(target_os = "macos")]

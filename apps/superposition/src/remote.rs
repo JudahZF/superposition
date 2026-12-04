@@ -1,43 +1,37 @@
-//! Remote operation: `--serve` runs the engine and its UI without a window for remote clients;
-//! `--connect` opens a window that shows and drives a served engine.
+//! Remote operation: `--serve` runs the engine without a window and serves the web UI, the
+//! host API (`POST /api/call`), and streamed window frames (`GET /window/<id>/frame`) over
+//! loopback HTTP; `--connect` opens an unprivileged Tauri 3 +
+//! CEF window on a served engine, whose UI then calls that API over HTTP.
 //!
 //! ```text
-//! superposition --serve [--bind ADDR] [--name NAME] [--pair]
-//! superposition --connect HOST[:PORT] [--pair CODE] [--viewer]
+//! superposition --serve [--bind 127.0.0.1:PORT] [--name NAME] [--web DIR]
+//! superposition --connect HOST[:PORT]
 //! ```
-//!
-//! The served UI is the normal app UI, so streamed plug-in editors appear on the client too. On
-//! macOS the served engine also has its workers stream their native editor windows, while a client
-//! is connected. An engine opens pairing on its first start, or with `--pair`, and prints the
-//! six-digit code.
 
 use std::{
-    net::{SocketAddr, ToSocketAddrs},
-    path::PathBuf,
+    collections::HashMap,
+    fs,
+    io::{Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use eframe::egui;
-use sp_remote::{
-    ClientConfig, ClientStatus, DEFAULT_PORT, RemoteClient, RemoteServer, RemoteView, Role,
-    ServerConfig,
-};
 use sp_session::SessionController;
 
-use crate::{ProductRuntime, default_application_support, default_session_root, ui};
+use crate::{
+    ProductRuntime, default_application_support, default_session_root,
+    host::{self, FrameResponse, HostHandle, WindowStream},
+};
 
-const PAIRING_LIFETIME: Duration = Duration::from_mins(10);
-/// The shortest frame interval, and the longest (the engine keeps polling workers and audio).
-const ACTIVE_FRAME: Duration = Duration::from_millis(16);
-const IDLE_FRAME: Duration = Duration::from_millis(250);
-/// How often an idle server checks for client input.
-const INPUT_POLL: Duration = Duration::from_millis(4);
-/// The served window size before a controller connects.
-const DEFAULT_SCREEN: egui::Vec2 = egui::vec2(1180.0, 720.0);
+/// Default HTTP port for `--serve` and `--connect`.
+pub(crate) const DEFAULT_PORT: u16 = 48_220;
+
+const MAX_CONCURRENT_HTTP_CLIENTS: usize = 32;
 
 /// Whether these arguments select a remote mode.
 pub(crate) fn is_remote(arguments: &[String]) -> bool {
@@ -57,247 +51,533 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
 }
 
 fn host_name() -> String {
-    std::fs::read_to_string("/etc/hostname")
+    fs::read_to_string("/etc/hostname")
         .ok()
         .map(|name| name.trim().to_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "Superposition".to_owned())
 }
 
-fn remote_state(directory: &str) -> PathBuf {
-    default_application_support().join(directory)
-}
-
-/// The `--serve` options.
 struct ServeOptions {
-    bind: Option<SocketAddr>,
+    bind: SocketAddr,
     name: String,
-    /// Show a pairing code even when clients are already paired.
-    pair: bool,
+    web_dir: Option<PathBuf>,
 }
 
 impl ServeOptions {
     fn parse(arguments: &[String]) -> Result<Self, String> {
-        let mut options = Self {
-            bind: None,
-            name: host_name(),
-            pair: false,
-        };
+        let mut bind = SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT));
+        let mut name = host_name();
+        let mut web_dir = None;
         let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
             match argument.as_str() {
                 "--bind" => {
-                    options.bind = Some(
-                        arguments
-                            .next()
-                            .ok_or("--bind needs an address")?
-                            .parse()
-                            .map_err(|error| format!("invalid --bind address: {error}"))?,
+                    bind = arguments
+                        .next()
+                        .ok_or("--bind needs an address")?
+                        .parse()
+                        .map_err(|error| format!("invalid --bind address: {error}"))?;
+                }
+                "--name" => {
+                    name.clone_from(arguments.next().ok_or("--name needs a value")?);
+                }
+                "--web" => {
+                    web_dir = Some(PathBuf::from(
+                        arguments.next().ok_or("--web needs a directory path")?,
+                    ));
+                }
+                "--pair" => {
+                    return Err(
+                        "--pair is unavailable until TLS and pairing authentication are restored \
+                         for the web transport; bind loopback and tunnel over SSH or TLS"
+                            .to_owned(),
                     );
                 }
-                "--name" => options
-                    .name
-                    .clone_from(arguments.next().ok_or("--name needs a value")?),
-                "--pair" => options.pair = true,
                 other => return Err(format!("unknown --serve option `{other}`")),
             }
         }
-        Ok(options)
+        if !bind.ip().is_loopback() {
+            return Err(format!(
+                "refusing to bind unauthenticated HTTP on non-loopback address {bind}; \
+                 bind a loopback address (e.g. 127.0.0.1:{DEFAULT_PORT}) and forward over SSH or a TLS reverse proxy"
+            ));
+        }
+        Ok(Self {
+            bind,
+            name,
+            web_dir,
+        })
+    }
+}
+
+fn resolve_web_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = explicit {
+        candidates.push(dir.to_path_buf());
+    } else {
+        if let Some(env_dir) = std::env::var_os("SUPERPOSITION_WEB_DIR") {
+            candidates.push(PathBuf::from(env_dir));
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            candidates.push(exe_dir.join("web"));
+            candidates.push(exe_dir.join("../Resources/web"));
+            candidates.push(exe_dir.join("../share/superposition/web"));
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("web/dist"));
+        }
+    }
+    for candidate in &candidates {
+        if candidate.join("index.html").is_file() {
+            return Ok(candidate.clone());
+        }
+    }
+    let searched = candidates
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "cannot find built web UI (index.html); pass `--web DIR` or set SUPERPOSITION_WEB_DIR (searched: {searched})"
+    ))
+}
+
+fn content_type(name: &str) -> Option<&'static str> {
+    Some(match name.rsplit_once('.')?.1 {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        "ttf" => "font/ttf",
+        "woff2" => "font/woff2",
+        _ => return None,
+    })
+}
+
+fn load_web_files(dir: &Path) -> Result<HashMap<String, (&'static str, Vec<u8>)>, String> {
+    fn walk(
+        dir: &Path,
+        prefix: &str,
+        out: &mut HashMap<String, (&'static str, Vec<u8>)>,
+    ) -> Result<(), String> {
+        let entries = fs::read_dir(dir)
+            .map_err(|error| format!("cannot read web dir {}: {error}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') || name.contains('/') || name.contains('\\') || name == ".." {
+                continue;
+            }
+            let ft = entry.file_type().map_err(|error| error.to_string())?;
+            if ft.is_symlink() {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if ft.is_dir() {
+                walk(&entry.path(), &rel, out)?;
+            } else if ft.is_file()
+                && let Some(kind) = content_type(&rel)
+            {
+                let bytes = fs::read(entry.path()).map_err(|error| error.to_string())?;
+                out.insert(rel, (kind, bytes));
+            }
+        }
+        Ok(())
+    }
+
+    let mut out = HashMap::new();
+    walk(dir, "", &mut out)?;
+    if !out.contains_key("index.html") {
+        return Err(format!("{} has no index.html", dir.display()));
+    }
+    Ok(out)
+}
+
+/// Largest accepted request head and body.
+const MAX_HEAD_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    query: Option<String>,
+    /// Lower-case names.
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(candidate, _)| candidate == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let head_end = loop {
+        if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end;
+        }
+        if buffer.len() > MAX_HEAD_BYTES {
+            return None;
+        }
+        let read = stream.read(&mut chunk).ok().filter(|read| *read > 0)?;
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let head = std::str::from_utf8(&buffer[..head_end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let mut request_line = lines.next()?.split_whitespace();
+    let method = request_line.next()?.to_owned();
+    let target = request_line.next()?;
+    let (path, query) = target
+        .split_once('?')
+        .map_or((target, None), |(path, query)| (path, Some(query)));
+    let (path, query) = (path.to_owned(), query.map(str::to_owned));
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
+        .collect();
+    let length = headers
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .map_or(Some(0), |(_, value)| value.parse::<usize>().ok())
+        .filter(|length| *length <= MAX_BODY_BYTES)?;
+    let mut body = buffer.split_off(head_end + 4);
+    while body.len() < length {
+        let read = stream.read(&mut chunk).ok().filter(|read| *read > 0)?;
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(length);
+    Some(HttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
+}
+
+fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+}
+
+const JSON: &str = "application/json; charset=utf-8";
+const TEXT: &str = "text/plain; charset=utf-8";
+
+/// Whether the request names a loopback `Host`, so DNS rebinding cannot reach the host API or
+/// window pixels. A TLS reverse proxy must forward with a loopback `Host`.
+fn loopback_host(request: &HttpRequest) -> bool {
+    let host = request.header("host").unwrap_or_default();
+    let host_name = if host.starts_with('[') {
+        host.split_once(']').map_or(host, |(name, _)| name)
+    } else {
+        host.rsplit_once(':').map_or(host, |(name, _)| name)
+    };
+    is_loopback_host_str(host_name)
+}
+
+/// Whether a call may operate the host: a JSON body, so a cross-site page cannot send it
+/// without a CORS preflight (which this server never grants), and a [`loopback_host`].
+fn call_allowed(request: &HttpRequest) -> bool {
+    request
+        .header("content-type")
+        .is_some_and(|kind| kind.starts_with("application/json"))
+        && loopback_host(request)
+}
+
+/// `GET /window/<id>/frame[?have=<version>]`: see [`WindowStream::frame`]. Without CORS
+/// headers, only same-origin pages can read the pixels.
+fn window_frame(windows: Option<&WindowStream>, request: &HttpRequest) -> (&'static str, Vec<u8>) {
+    let response = windows.map_or(FrameResponse::NotFound, |windows| {
+        windows.frame(&request.path, request.query.as_deref())
+    });
+    match response {
+        FrameResponse::Pixels(body) => ("200 OK", body),
+        FrameResponse::Unchanged => ("204 No Content", Vec::new()),
+        FrameResponse::NotFound => ("404 Not Found", Vec::new()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallRequest {
+    method: String,
+    #[serde(default)]
+    params: serde_json::Value,
+}
+
+/// Runs `POST /api/call`: `{method, params}` in, the result JSON out, or `{error}` with 422.
+fn api_call(host: &HostHandle, request: &HttpRequest) -> (&'static str, Vec<u8>) {
+    let result = serde_json::from_slice::<CallRequest>(&request.body)
+        .map_err(|error| format!("invalid call: {error}"))
+        .and_then(|call| host.call(&call.method, call.params));
+    let (status, value) = match result {
+        Ok(value) => ("200 OK", value),
+        Err(error) => (
+            "422 Unprocessable Content",
+            serde_json::json!({ "error": error }),
+        ),
+    };
+    (status, serde_json::to_vec(&value).unwrap_or_default())
+}
+
+/// `/api/status`: who is serving and the session's headline state.
+fn status_json(name: &str, host: &HostHandle) -> Vec<u8> {
+    let snapshot = host
+        .call("snapshot", serde_json::Value::Null)
+        .unwrap_or_default();
+    serde_json::to_vec(&serde_json::json!({
+        "name": name,
+        "racks": snapshot["racks"].as_array().map_or(0, Vec::len),
+        "dirty": snapshot["session"]["dirty"],
+        "engine": snapshot["engine"]["state"],
+    }))
+    .unwrap_or_default()
+}
+
+fn handle_http(
+    mut stream: TcpStream,
+    files: &HashMap<String, (&'static str, Vec<u8>)>,
+    name: &str,
+    host: &HostHandle,
+    windows: Option<&WindowStream>,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let Some(request) = read_request(&mut stream) else {
+        respond(&mut stream, "400 Bad Request", TEXT, b"bad request\n");
+        return;
+    };
+    match (request.method.as_str(), request.path.as_str()) {
+        ("POST", "/api/call") if call_allowed(&request) => {
+            let (status, body) = api_call(host, &request);
+            respond(&mut stream, status, JSON, &body);
+        }
+        ("POST", "/api/call") => respond(&mut stream, "403 Forbidden", TEXT, b"forbidden\n"),
+        ("GET", path) if path.starts_with("/window/") => {
+            if loopback_host(&request) {
+                let (status, body) = window_frame(windows, &request);
+                respond(&mut stream, status, "application/octet-stream", &body);
+            } else {
+                respond(&mut stream, "403 Forbidden", TEXT, b"forbidden\n");
+            }
+        }
+        ("GET", "/api/status") => {
+            respond(&mut stream, "200 OK", JSON, &status_json(name, host));
+        }
+        ("GET", path) => {
+            let key = path.strip_prefix('/').unwrap_or("");
+            let key = if key.is_empty() { "index.html" } else { key };
+            match files.get(key) {
+                Some((kind, body)) => respond(&mut stream, "200 OK", kind, body),
+                None => respond(&mut stream, "404 Not Found", TEXT, b"not found\n"),
+            }
+        }
+        _ => respond(
+            &mut stream,
+            "405 Method Not Allowed",
+            TEXT,
+            b"GET, or POST /api/call\n",
+        ),
     }
 }
 
 fn serve(arguments: &[String]) -> Result<(), String> {
-    let ServeOptions { bind, name, pair } = ServeOptions::parse(arguments)?;
+    let ServeOptions {
+        bind,
+        name,
+        web_dir,
+    } = ServeOptions::parse(arguments)?;
     let controller = SessionController::open(default_session_root())
         .map_err(|error| format!("cannot open the session: {error}"))?;
-    let recovery_offered = controller.recovery_offered();
-    #[allow(unused_mut, reason = "macOS streams worker editors to clients")]
-    let mut runtime = ProductRuntime::open(default_application_support());
-    #[cfg(target_os = "macos")]
-    if let Ok(product) = runtime.as_mut() {
-        product.stream_editors();
-    }
-    let ctx = egui::Context::default();
-    // Streamed editor frames and other threads ask for a repaint; the loop below sleeps until
-    // input arrives or its next frame is due, so a request brings that frame forward.
-    let repaint_requested = Arc::new(AtomicBool::new(false));
-    ctx.set_request_repaint_callback({
-        let repaint_requested = Arc::clone(&repaint_requested);
-        move |request| {
-            if request.delay.is_zero() {
-                repaint_requested.store(true, Ordering::Release);
-            }
-        }
-    });
-    ui::install_style(&ctx);
-    let mut app = ui::LiveRackApp::new(controller, recovery_offered, runtime);
-
-    let start = |bind| {
-        RemoteServer::start(ServerConfig {
-            bind,
-            state_dir: remote_state("remote"),
-            name: name.clone(),
-        })
-    };
-    // By default listen dual-stack, or on IPv4 alone where IPv6 is disabled.
-    let server = match bind {
-        Some(bind) => start(bind),
-        None => start(([0_u16; 8], DEFAULT_PORT).into())
-            .or_else(|_| start(([0, 0, 0, 0], DEFAULT_PORT).into())),
-    }
-    .map_err(|error| format!("cannot start the remote server: {error}"))?;
-    println!(
-        "serving on {} (fingerprint {})",
-        server.local_addr(),
-        server.fingerprint()
-    );
-    if pair || server.paired_clients() == 0 {
-        let code = server.open_pairing(PAIRING_LIFETIME);
-        println!("pairing code: {code} (valid for 10 minutes)");
-    }
+    let resolved_web_dir = resolve_web_dir(web_dir.as_deref())?;
+    let files = Arc::new(load_web_files(&resolved_web_dir)?);
+    let listener = TcpListener::bind(bind)
+        .map_err(|error| format!("cannot bind remote server on {bind}: {error}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| format!("cannot configure remote socket: {error}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|error| format!("cannot inspect bound address: {error}"))?;
 
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&stop))
             .map_err(|error| format!("cannot handle signals: {error}"))?;
     }
-    let started = Instant::now();
-    let mut screen = egui::Rect::from_min_size(egui::Pos2::ZERO, DEFAULT_SCREEN);
-    let mut viewports = egui::ViewportIdMap::default();
-    let mut next_frame = Instant::now();
-    let mut last_frame = Instant::now();
-    while !stop.load(Ordering::Relaxed) {
-        if repaint_requested.swap(false, Ordering::Acquire) {
-            next_frame = next_frame.min(last_frame + ACTIVE_FRAME);
+    let host_thread = host::spawn(
+        controller,
+        ProductRuntime::open(default_application_support()),
+    )?;
+    let host = host_thread.handle();
+    let windows = host_thread.windows();
+    let name: Arc<str> = name.into();
+    println!("Superposition `{name}` serving web UI on http://{addr}/");
+
+    let active_clients = Arc::new(AtomicUsize::new(0));
+    let result = loop {
+        if stop.load(Ordering::Relaxed) {
+            break Ok(());
         }
-        let input = server.take_input();
-        // Render only for input or when the UI asked to repaint (meters, timers, polling).
-        if input.is_none() && Instant::now() < next_frame {
-            std::thread::sleep(INPUT_POLL);
-            continue;
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if active_clients.fetch_add(1, Ordering::Relaxed) >= MAX_CONCURRENT_HTTP_CLIENTS {
+                    active_clients.fetch_sub(1, Ordering::Relaxed);
+                    drop(stream);
+                    continue;
+                }
+                let files = Arc::clone(&files);
+                let name = Arc::clone(&name);
+                let host = host.clone();
+                let windows = windows.clone();
+                let active = Arc::clone(&active_clients);
+                let spawn_result = std::thread::Builder::new()
+                    .name("sp-http-client".to_owned())
+                    .spawn(move || {
+                        handle_http(stream, &files, &name, &host, windows.as_ref());
+                        active.fetch_sub(1, Ordering::Relaxed);
+                    });
+                if spawn_result.is_err() {
+                    active_clients.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            Err(error) => break Err(format!("remote accept failed: {error}")),
         }
-        let mut input = input.unwrap_or_default();
-        // Between controller inputs, keep laying out for the controller's last window.
-        match input.screen_rect {
-            Some(rect) => screen = rect,
-            None => input.screen_rect = Some(screen),
-        }
-        if input.viewports.is_empty() {
-            input.viewports.clone_from(&viewports);
-        } else {
-            viewports.clone_from(&input.viewports);
-        }
-        input.time = Some(started.elapsed().as_secs_f64());
-        #[cfg(target_os = "macos")]
-        app.set_remote_watched(!server.clients().is_empty());
-        last_frame = Instant::now();
-        let mut output = ctx.run(input, |ctx| app.frame(ctx));
-        server.publish(&ctx, &mut output);
-        let repaint = output
-            .viewport_output
-            .get(&egui::ViewportId::ROOT)
-            .map_or(IDLE_FRAME, |viewport| viewport.repaint_delay);
-        next_frame = Instant::now() + repaint.clamp(ACTIVE_FRAME, IDLE_FRAME);
+    };
+    host_thread.shutdown();
+    result
+}
+
+fn is_loopback_host_str(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
     }
-    eframe::App::on_exit(&mut app, None);
-    Ok(())
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_loopback_host(url: &tauri::Url) -> bool {
+    url.host_str().is_some_and(is_loopback_host_str)
+}
+
+fn parse_connect_url(target: &str) -> Result<tauri::Url, String> {
+    let url = if target.starts_with("http://") || target.starts_with("https://") {
+        target.to_owned()
+    } else {
+        let (host_part, has_port) = if let Some(rest) = target.strip_prefix('[') {
+            match rest.split_once(']') {
+                Some((ip, after)) => (ip, after.starts_with(':')),
+                None => (target, false),
+            }
+        } else if target.matches(':').count() == 1 {
+            let (host, _) = target.split_once(':').unwrap_or((target, ""));
+            (host, true)
+        } else {
+            (target, false)
+        };
+        let scheme = if is_loopback_host_str(host_part) {
+            "http"
+        } else {
+            "https"
+        };
+        if has_port {
+            format!("{scheme}://{target}/")
+        } else if host_part.contains(':') && !target.starts_with('[') {
+            format!("{scheme}://[{target}]:{DEFAULT_PORT}/")
+        } else {
+            format!("{scheme}://{target}:{DEFAULT_PORT}/")
+        }
+    };
+    let parsed: tauri::Url = url
+        .parse()
+        .map_err(|error| format!("invalid remote URL `{url}`: {error}"))?;
+    if parsed.scheme() == "http" && !is_loopback_host(&parsed) {
+        return Err(format!(
+            "refusing plaintext http:// connection to non-loopback host `{parsed}`; use https:// or tunnel via localhost"
+        ));
+    }
+    Ok(parsed)
 }
 
 fn connect(arguments: &[String]) -> Result<(), String> {
-    let mut arguments = arguments.iter();
     let target = arguments
-        .next()
+        .first()
         .ok_or("--connect needs HOST or HOST:PORT")?;
-    let server = resolve(target)?;
-    let mut pairing_code = None;
-    let mut role = Role::Controller;
-    while let Some(argument) = arguments.next() {
-        match argument.as_str() {
-            "--pair" => {
-                pairing_code = Some(arguments.next().ok_or("--pair needs the code")?.clone());
-            }
-            "--viewer" => role = Role::Viewer,
-            other => return Err(format!("unknown --connect option `{other}`")),
-        }
+    let parsed = parse_connect_url(target)?;
+    let title = format!("Superposition — {target}");
+    tauri::Builder::default()
+        .runtime(tauri_runtime_cef::Cef::default())
+        .setup(move |app| {
+            tauri::WebviewWindowBuilder::new(app, "remote", tauri::WebviewUrl::External(parsed))
+                // The served UI has no IPC here; it calls the host over `POST /api/call`.
+                .initialization_script("window.__SUPERPOSITION_TRANSPORT__ = 'http';")
+                .title(title)
+                .inner_size(1280.0, 800.0)
+                .min_inner_size(960.0, 640.0)
+                .build()?;
+            Ok(())
+        })
+        .run(crate::desktop::tauri_context())
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_PORT, ServeOptions, parse_connect_url};
+
+    #[test]
+    fn serve_defaults_to_loopback_and_rejects_public_bind_and_pair() {
+        let opts = ServeOptions::parse(&[]).expect("default options should parse");
+        assert!(opts.bind.ip().is_loopback());
+        assert_eq!(opts.bind.port(), DEFAULT_PORT);
+
+        let public = ServeOptions::parse(&["--bind".to_owned(), "0.0.0.0:48220".to_owned()]);
+        assert!(public.is_err());
+
+        let pair = ServeOptions::parse(&["--pair".to_owned()]);
+        assert!(pair.is_err());
     }
-    let client = RemoteClient::connect(ClientConfig {
-        server,
-        state_dir: remote_state("remote-client"),
-        name: host_name(),
-        role,
-        pairing_code,
-    })
-    .map_err(|error| format!("cannot start the remote client: {error}"))?;
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size(DEFAULT_SCREEN)
-            .with_min_inner_size([960.0, 640.0])
-            .with_title(format!("Superposition — {target}")),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Superposition remote",
-        options,
-        Box::new(move |cc| {
-            ui::install_style(&cc.egui_ctx);
-            client.repaint_on_receive(&cc.egui_ctx);
-            Ok(Box::new(RemoteApp {
-                client,
-                view: RemoteView::new(),
-            }))
-        }),
-    )
-    .map_err(|error| error.to_string())
-}
 
-fn resolve(target: &str) -> Result<SocketAddr, String> {
-    let with_port = if target.contains(':') && !target.ends_with(']') {
-        target.to_owned()
-    } else {
-        format!("{target}:{DEFAULT_PORT}")
-    };
-    with_port
-        .to_socket_addrs()
-        .map_err(|error| format!("cannot resolve {target}: {error}"))?
-        .next()
-        .ok_or_else(|| format!("{target} has no address"))
-}
+    #[test]
+    fn connect_uses_http_for_loopback_and_https_for_remote_hosts() {
+        let local = parse_connect_url("127.0.0.1").expect("loopback ip should parse");
+        assert_eq!(local.as_str(), "http://127.0.0.1:48220/");
 
-/// The client window: the engine's UI, plus connection state and a takeover button.
-struct RemoteApp {
-    client: RemoteClient,
-    view: RemoteView,
-}
+        let localhost = parse_connect_url("localhost:5000").expect("localhost port should parse");
+        assert_eq!(localhost.as_str(), "http://localhost:5000/");
 
-impl eframe::App for RemoteApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        match self.client.status() {
-            ClientStatus::Connected { role, .. } => {
-                self.view.show(ctx, &self.client);
-                if role == Role::Viewer {
-                    egui::Area::new(egui::Id::new("remote-viewer"))
-                        .anchor(egui::Align2::RIGHT_TOP, [-12.0, 12.0])
-                        .order(egui::Order::Foreground)
-                        .show(ctx, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Watching");
-                                if ui.button("Take control").clicked() {
-                                    self.client.take_control();
-                                }
-                            });
-                        });
-                }
-            }
-            ClientStatus::Connecting => {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.centered_and_justified(|ui| ui.label("Connecting to the engine…"));
-                });
-            }
-            ClientStatus::Closed(reason) => {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.centered_and_justified(|ui| ui.label(format!("Disconnected: {reason}")));
-                });
-            }
-        }
+        let remote = parse_connect_url("studio.example.com").expect("remote host should parse");
+        assert_eq!(remote.as_str(), "https://studio.example.com:48220/");
+
+        let plaintext_remote = parse_connect_url("http://studio.example.com:48220/");
+        assert!(plaintext_remote.is_err());
     }
 }

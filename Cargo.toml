@@ -22,8 +22,6 @@ members = [
     "crates/sp-session",
     "crates/sp-midi",
     "crates/sp-wine",
-    "crates/sp-ui",
-    "crates/sp-remote",
     "crates/sp-window-stream",
     "tools/lane-adapter",
     "tools/vm-probe",

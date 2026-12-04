@@ -3,20 +3,21 @@
 //! All plug-in discovery and hosting is driven from this process, but all third-party code stays
 //! in the scanner or one retained worker process per rack.
 
+mod desktop;
 #[cfg(target_os = "linux")]
 mod doctor;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 mod editor_display;
 #[cfg(audio_backend)]
 mod engine;
 mod headless;
+mod host;
 mod maintenance;
 #[cfg(test)]
 mod maintenance_tests;
 #[cfg(audio_backend)]
 mod platform_audio;
 mod remote;
-mod ui;
 #[cfg(all(test, target_os = "linux", audio_backend))]
 mod wine_tests;
 
@@ -33,7 +34,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui;
 use sp_protocol::{
     control::{
         BankIdentity, ControlOperation, ControlResponse, ControlResponseStatus, ControlTarget,
@@ -59,8 +59,6 @@ use sp_supervisor::{
     WorkerControlSession,
 };
 use sp_wine::WineEnvironment;
-
-use ui::LiveRackApp;
 
 const QUARANTINE_THRESHOLD: u32 = 3;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -175,9 +173,6 @@ pub(crate) struct ProductRuntime {
     /// Linux: the private display that editors draw on, and its window streamer.
     #[cfg(target_os = "linux")]
     editor_display: Option<editor_display::EditorDisplay>,
-    /// macOS: the socket workers stream their editor windows to, while serving remote clients.
-    #[cfg(target_os = "macos")]
-    editor_stream: Option<editor_display::EditorStreamSocket>,
 }
 
 /// How one rack position is produced by a live layout change.
@@ -841,8 +836,6 @@ impl ProductRuntime {
             mixed_restart_budgets: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             editor_display,
-            #[cfg(target_os = "macos")]
-            editor_stream: None,
         };
         #[cfg(target_os = "linux")]
         runtime.share_display_with_wine();
@@ -1089,13 +1082,20 @@ impl ProductRuntime {
                         |class| class.identity.name.clone(),
                     ),
                     vendor: class.map_or_else(String::new, |class| class.identity.vendor.clone()),
-                    reason: match (entry.metadata.architecture, entry.metadata.outcome) {
-                        (sp_model::PluginArchitecture::X86_64, _)
-                        | (_, sp_model::PluginScanOutcome::UnsupportedArchitecture) => "Intel only",
-                        (_, sp_model::PluginScanOutcome::TimedOut) => "scan timed out",
-                        (_, sp_model::PluginScanOutcome::Crashed) => "scan crashed",
-                        (_, sp_model::PluginScanOutcome::InvalidBundle) => "invalid bundle",
-                        (_, sp_model::PluginScanOutcome::SdkError) => "failed to load",
+                    // The outcome says why; an x86_64 bundle is only "Intel only" where it
+                    // is not native (Apple Silicon), which the scanner reports as such.
+                    reason: match entry.metadata.outcome {
+                        sp_model::PluginScanOutcome::UnsupportedArchitecture => {
+                            if cfg!(target_os = "macos") {
+                                "Intel only"
+                            } else {
+                                "not built for this CPU"
+                            }
+                        }
+                        sp_model::PluginScanOutcome::TimedOut => "scan timed out",
+                        sp_model::PluginScanOutcome::Crashed => "scan crashed",
+                        sp_model::PluginScanOutcome::InvalidBundle => "invalid bundle",
+                        sp_model::PluginScanOutcome::SdkError => "failed to load",
                         _ => "unreadable",
                     },
                 }
@@ -2629,10 +2629,6 @@ impl ProductRuntime {
         Ok(())
     }
 
-    pub(crate) fn native_editor_pending(&self) -> bool {
-        !self.editor_requests.is_empty()
-    }
-
     /// Delivers one completed editor request. A successful open marks the slot's editor open;
     /// picture polls learn when the user closes it.
     pub(crate) fn poll_native_editor_result(
@@ -2908,6 +2904,7 @@ impl ProductRuntime {
         })
     }
 
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn maintenance_pending(&self) -> bool {
         self.workers.values().any(|worker| {
             worker.maintenance.as_ref().is_some_and(|maintenance| {
@@ -4320,7 +4317,8 @@ fn worker_arguments(
     ]
 }
 
-fn main() -> eframe::Result<()> {
+#[tauri_runtime_cef::cef_entry_point]
+fn main() -> std::process::ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(target_os = "linux")]
     if arguments.iter().any(|argument| argument == "--doctor") {
@@ -4338,46 +4336,33 @@ fn main() -> eframe::Result<()> {
     if remote::is_remote(&arguments) {
         if let Err(error) = remote::run(&arguments) {
             eprintln!("Superposition: {error}");
-            std::process::exit(1);
+            return std::process::ExitCode::FAILURE;
         }
-        return Ok(());
+        return std::process::ExitCode::SUCCESS;
     }
     if !arguments.is_empty() {
         if let Err(error) = headless::run(&arguments) {
             eprintln!("Superposition: {error}");
-            std::process::exit(1);
+            return std::process::ExitCode::FAILURE;
         }
-        return Ok(());
+        return std::process::ExitCode::SUCCESS;
     }
     let session_root = default_session_root();
-    let controller = SessionController::open(&session_root)
-        .map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
-    let recovery_offered = controller.recovery_offered();
-    let runtime = ProductRuntime::open(default_application_support()).map(|mut runtime| {
-        if let Some(settings) = &controller.document().model.audio_settings {
-            runtime.set_sample_rate(settings.sample_rate_hz);
+    let controller = match SessionController::open(&session_root) {
+        Ok(controller) => controller,
+        Err(error) => {
+            eprintln!("Superposition: cannot open session: {error}");
+            return std::process::ExitCode::FAILURE;
         }
-        runtime
-    });
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 720.0])
-            .with_min_inner_size([960.0, 640.0])
-            .with_title("Superposition"),
-        ..Default::default()
     };
-    eframe::run_native(
-        "Superposition",
-        native_options,
-        Box::new(move |cc| {
-            ui::install_style(&cc.egui_ctx);
-            Ok(Box::new(LiveRackApp::new(
-                controller,
-                recovery_offered,
-                runtime,
-            )))
-        }),
-    )
+    let runtime = ProductRuntime::open(default_application_support());
+    match desktop::run(controller, runtime) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Superposition: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 /// The catalog, quarantine, Wine prefix, and remote identity live here.

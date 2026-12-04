@@ -11,6 +11,10 @@ pub(crate) use sp_audio_io_macos::{
 };
 
 #[cfg(target_os = "linux")]
+#[allow(
+    unused_imports,
+    reason = "re-exported for Tunnel device wiring in desktop IPC"
+)]
 pub(crate) use linux::{
     PlatformAudioDevice, PlatformAudioEndpoint, enumerate_devices, set_tunnel_device, tunnel_device,
 };

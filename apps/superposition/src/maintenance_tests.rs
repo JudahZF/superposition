@@ -68,8 +68,6 @@ pub(crate) fn runtime(scans: Vec<CachedScan>) -> ProductRuntime {
         mixed_restart_budgets: BTreeMap::new(),
         #[cfg(target_os = "linux")]
         editor_display: None,
-        #[cfg(target_os = "macos")]
-        editor_stream: None,
     }
 }
 
