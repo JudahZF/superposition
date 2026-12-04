@@ -33,8 +33,22 @@ use sp_window_stream::{
 
 use super::Host;
 
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "only Linux streams editors from a private display"
+    )
+)]
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 /// A stalled streamer must not hold the state lock for long.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "only Linux streams editors from a private display"
+    )
+)]
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Wheel input per notch, in CSS pixels (a DOM line is 40 of them).
 const PIXELS_PER_NOTCH: f32 = 40.0;
@@ -91,6 +105,13 @@ pub(crate) enum FrameResponse {
 
 impl WindowStream {
     /// Starts the connection thread for the streamer listening at `socket`.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "only Linux streams editors from a private display"
+        )
+    )]
     pub(crate) fn connect(socket: PathBuf) -> Result<Self, String> {
         let stream = Self {
             shared: Arc::new(Shared {
@@ -229,6 +250,13 @@ impl Shared {
 
     /// Greets the streamer as the controller and applies its messages until the connection
     /// ends.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "only Linux streams editors from a private display"
+        )
+    )]
     fn session(&self, mut stream: UnixStream) -> Result<(), String> {
         let mut reader = stream.try_clone().map_err(|error| error.to_string())?;
         stream
@@ -260,6 +288,13 @@ impl Shared {
     }
 }
 
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "only Linux streams editors from a private display"
+    )
+)]
 impl State {
     fn apply(&mut self, message: &ServerMessage) -> Result<(), String> {
         let connection = self.connection.as_mut().ok_or("not connected")?;
