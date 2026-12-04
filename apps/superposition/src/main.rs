@@ -1082,13 +1082,20 @@ impl ProductRuntime {
                         |class| class.identity.name.clone(),
                     ),
                     vendor: class.map_or_else(String::new, |class| class.identity.vendor.clone()),
-                    reason: match (entry.metadata.architecture, entry.metadata.outcome) {
-                        (sp_model::PluginArchitecture::X86_64, _)
-                        | (_, sp_model::PluginScanOutcome::UnsupportedArchitecture) => "Intel only",
-                        (_, sp_model::PluginScanOutcome::TimedOut) => "scan timed out",
-                        (_, sp_model::PluginScanOutcome::Crashed) => "scan crashed",
-                        (_, sp_model::PluginScanOutcome::InvalidBundle) => "invalid bundle",
-                        (_, sp_model::PluginScanOutcome::SdkError) => "failed to load",
+                    // The outcome says why; an x86_64 bundle is only "Intel only" where it
+                    // is not native (Apple Silicon), which the scanner reports as such.
+                    reason: match entry.metadata.outcome {
+                        sp_model::PluginScanOutcome::UnsupportedArchitecture => {
+                            if cfg!(target_os = "macos") {
+                                "Intel only"
+                            } else {
+                                "not built for this CPU"
+                            }
+                        }
+                        sp_model::PluginScanOutcome::TimedOut => "scan timed out",
+                        sp_model::PluginScanOutcome::Crashed => "scan crashed",
+                        sp_model::PluginScanOutcome::InvalidBundle => "invalid bundle",
+                        sp_model::PluginScanOutcome::SdkError => "failed to load",
                         _ => "unreadable",
                     },
                 }
