@@ -3,32 +3,35 @@
 //! Linux: plug-in editors, Windows installers and licence managers draw on the engine's private
 //! Xvfb, and `sp-window-streamer` sends their pixels over a Unix socket. [`WindowStream`] holds
 //! the one controller connection to it: a background thread reconnects every
-//! [`RECONNECT_INTERVAL`], keeps an RGBA framebuffer per window, and counts changes so clients
-//! poll cheaply.
+//! [`RECONNECT_INTERVAL`], keeps an RGBA framebuffer per window, and logs what each frame
+//! changed.
 //!
 //! The UI reaches the windows two ways:
 //! - Host methods (`window.list`, `window.input`, `window.close`) through [`super::Host::call`].
-//! - `GET /window/<id>/frame[?have=<version>]` ([`WindowStream::frame`]) for the pixels, which
-//!   never travel as JSON. The desktop shell serves it on a custom URI scheme, `--serve` over
-//!   HTTP.
+//!   `windowsVersion` in `meters` moves when the list changes.
+//! - `GET /window/frames?have=<id>.<version>,…` ([`WindowStream::frames`]) for the pixels, which
+//!   never travel as JSON. The request waits until one of the named windows draws, then answers
+//!   with only the pixels that changed since the client's versions, so a moving meter reaches
+//!   the screen at once and costs a few hundred bytes instead of the whole window. The desktop
+//!   shell serves it on a custom URI scheme, `--serve` over HTTP.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::Shutdown,
     os::unix::net::UnixStream,
     path::PathBuf,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
 use sp_window_stream::{
-    ClientMessage, InputEvent, PROTOCOL_VERSION, PointerButton, Role, ScrollAccumulator,
-    ServerMessage, WindowId, WindowInfo, WindowKind, WindowStreamClient, WireMessage,
-    keysym_for_char,
+    ClientMessage, InputEvent, PROTOCOL_VERSION, PointerButton, Rect, Role, ScrollAccumulator,
+    ServerMessage, StreamedWindow, WindowId, WindowInfo, WindowKind, WindowStreamClient,
+    WireMessage, keysym_for_char,
 };
 
 use super::Host;
@@ -52,9 +55,20 @@ const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Wheel input per notch, in CSS pixels (a DOM line is 40 of them).
 const PIXELS_PER_NOTCH: f32 = 40.0;
-/// Bytes before the pixels in a frame body: width `u32`, height `u32`, version `u64`, all
-/// little-endian.
-const FRAME_HEADER_BYTES: usize = 16;
+/// The longest a `/window/frames` request waits for a frame before it answers 204.
+pub(crate) const FRAMES_WAIT: Duration = Duration::from_secs(1);
+/// Most windows one `/window/frames` request may name.
+const MAX_WATCHED_WINDOWS: usize = 64;
+/// Bytes before the first rectangle in a frame body: width `u32`, height `u32`, version `u64`,
+/// rectangle count `u32`, all little-endian.
+const FRAME_HEADER_BYTES: usize = 20;
+/// Bytes before each rectangle's pixels: x, y, width, height, each `u16` little-endian.
+const RECT_HEADER_BYTES: usize = 8;
+/// Finished frames per window that a client can catch up from by changes alone. A client
+/// further behind gets the whole window.
+const FRAME_LOG_LEN: usize = 32;
+/// Above this many changed rectangles, a reply sends their bounding box instead.
+const MAX_REPLY_RECTS: usize = 64;
 
 /// The engine's connection to the window streamer. Cheap to clone; every clone shares it.
 #[derive(Clone)]
@@ -64,17 +78,21 @@ pub(crate) struct WindowStream {
 
 struct Shared {
     state: Mutex<State>,
+    /// Signalled after every change to [`State`], to wake waiting `/window/frames` requests.
+    changed: Condvar,
     stopped: AtomicBool,
 }
 
 #[derive(Default)]
 struct State {
     connection: Option<Connection>,
-    /// Bumps on every change a client can see: a window opened, changed, or closed, a frame
-    /// finished, or the connection came or went.
+    /// Bumps when the window list changes: a window opened, changed, or closed, or the
+    /// connection came or went. Frames do not move it.
     version: u64,
-    /// Per window: [`State::version`] when its last frame finished. Absent until the first.
-    frames: HashMap<WindowId, u64>,
+    /// Numbers finished frames across all windows, so each frame's version is unique.
+    frame_count: u64,
+    /// Per window: its finished frames. Absent until the first.
+    frames: HashMap<WindowId, FrameLog>,
     scroll: HashMap<WindowId, ScrollAccumulator>,
     /// The window that last took a press, which has the streamer's keyboard focus.
     focused: Option<WindowId>,
@@ -85,21 +103,63 @@ struct Connection {
     client: WindowStreamClient,
 }
 
-/// One streamed window as [`WindowStream::windows`] lists it.
-pub(super) struct ListedWindow {
-    pub(super) info: WindowInfo,
-    /// 0 until the first frame finishes.
-    pub(super) version: u64,
+/// One window's recent finished frames, oldest first: each frame's version and the
+/// rectangles that changed since the frame before it. Cleared when the window's size changes,
+/// since a client's older pixels no longer line up.
+struct FrameLog {
+    size: [usize; 2],
+    frames: VecDeque<(u64, Vec<Rect>)>,
 }
 
-/// What `GET /window/<id>/frame` answers.
+impl FrameLog {
+    /// The newest frame's version.
+    fn version(&self) -> u64 {
+        self.frames.back().map_or(0, |&(version, _)| version)
+    }
+
+    /// Records a finished frame of a window now `size` pixels.
+    fn push(&mut self, version: u64, size: [usize; 2], changed: Vec<Rect>) {
+        if size != self.size {
+            self.size = size;
+            self.frames.clear();
+        }
+        if self.frames.len() == FRAME_LOG_LEN {
+            self.frames.pop_front();
+        }
+        self.frames.push_back((version, changed));
+    }
+
+    /// What a client holding frame `have` must redraw to reach the newest one, or `None` when
+    /// it needs the whole window: it has no frame, an unknown one, or one too old.
+    fn changes_since(&self, have: u64) -> Option<Vec<Rect>> {
+        let held = self
+            .frames
+            .iter()
+            .position(|&(version, _)| version == have)?;
+        let mut rects: Vec<Rect> = self
+            .frames
+            .iter()
+            .skip(held + 1)
+            .flat_map(|(_, changed)| changed.iter().copied())
+            .collect();
+        if rects.len() > MAX_REPLY_RECTS {
+            rects = rects.into_iter().reduce(Rect::union).into_iter().collect();
+        }
+        Some(rects)
+    }
+}
+
+/// What `GET /window/frames` answers.
 #[derive(Debug, PartialEq)]
 pub(crate) enum FrameResponse {
-    /// 200: [`FRAME_HEADER_BYTES`] of header, then opaque RGBA8 rows, top to bottom.
+    /// 200: for each named window that drew since the client's version, its ID (`u32`
+    /// little-endian) and its frame: [`FRAME_HEADER_BYTES`] of header, then each changed
+    /// rectangle's [`RECT_HEADER_BYTES`] header and opaque RGBA8 rows, top to bottom. A client
+    /// with no usable earlier frame gets one rectangle covering the whole window.
     Pixels(Vec<u8>),
-    /// 204: the client's `have` version is current.
+    /// 204: none of the named windows drew before the wait ran out.
     Unchanged,
-    /// 404: no such window or path.
+    /// 404: another path, or a malformed `have` list.
     NotFound,
 }
 
@@ -116,6 +176,7 @@ impl WindowStream {
         let stream = Self {
             shared: Arc::new(Shared {
                 state: Mutex::new(State::default()),
+                changed: Condvar::new(),
                 stopped: AtomicBool::new(false),
             }),
         };
@@ -128,6 +189,7 @@ impl WindowStream {
                         // Any error ends the session; the streamer restarts with the display.
                         let _ = shared.session(connection);
                         shared.lock().disconnect();
+                        shared.changed.notify_all();
                     }
                     std::thread::sleep(RECONNECT_INTERVAL);
                 }
@@ -142,15 +204,16 @@ impl WindowStream {
         if let Some(connection) = &self.shared.lock().connection {
             let _ = connection.writer.shutdown(Shutdown::Both);
         }
+        self.shared.changed.notify_all();
     }
 
-    /// Moves whenever [`Self::windows`] or any window's pixels change.
+    /// Moves whenever [`Self::windows`] changes.
     pub(super) fn version(&self) -> u64 {
         self.shared.lock().version
     }
 
     /// The windows worth showing, in ID order: never empty ones or toolkit decorations.
-    pub(super) fn windows(&self) -> Vec<ListedWindow> {
+    pub(super) fn windows(&self) -> Vec<WindowInfo> {
         let state = self.shared.lock();
         let Some(connection) = &state.connection else {
             return Vec::new();
@@ -161,10 +224,7 @@ impl WindowStream {
             .filter(|window| window.size().iter().all(|&side| side > 0))
             .map(sp_window_stream::StreamedWindow::info)
             .filter(|info| !is_decoration(info))
-            .map(|info| ListedWindow {
-                info: info.clone(),
-                version: state.frames.get(&info.id).copied().unwrap_or(0),
-            })
+            .cloned()
             .collect()
     }
 
@@ -204,42 +264,110 @@ impl WindowStream {
             .send(&ClientMessage::Input(InputEvent::Close { window }))
     }
 
-    /// Answers `GET <path>?<query>`: `/window/<id>/frame`, where `have=<version>` in the query
-    /// skips the pixels while they are unchanged.
-    pub(crate) fn frame(&self, path: &str, query: Option<&str>) -> FrameResponse {
-        let Some(id) = path
-            .strip_prefix("/window/")
-            .and_then(|rest| rest.strip_suffix("/frame"))
-            .and_then(|id| id.parse().ok())
-            .map(WindowId)
-        else {
+    /// Answers `GET <path>?<query>`: `/window/frames?have=<id>.<version>,…` (see
+    /// [`parse_watched`]). Waits up to `wait` for one of the windows to draw past its version,
+    /// then sends what changed in each.
+    pub(crate) fn frames(&self, path: &str, query: Option<&str>, wait: Duration) -> FrameResponse {
+        let Some(mut have) = parse_watched(query).filter(|_| path == "/window/frames") else {
             return FrameResponse::NotFound;
         };
-        let have = query
-            .into_iter()
-            .flat_map(|query| query.split('&'))
-            .find_map(|pair| pair.strip_prefix("have="))
-            .and_then(|version| version.parse::<u64>().ok());
-        let state = self.shared.lock();
-        let (Some(window), Some(&version)) = (
-            state
-                .connection
-                .as_ref()
-                .and_then(|connection| connection.client.window(id)),
-            state.frames.get(&id),
-        ) else {
-            return FrameResponse::NotFound;
-        };
-        if have == Some(version) {
-            return FrameResponse::Unchanged;
+        let mut body = Vec::new();
+        if self.wait_for_frames(&mut have, wait, &mut body) {
+            FrameResponse::Pixels(body)
+        } else {
+            FrameResponse::Unchanged
         }
-        let [width, height] = window.size().map(|side| u32::try_from(side).unwrap_or(0));
-        let mut body = Vec::with_capacity(FRAME_HEADER_BYTES + window.rgba().len());
-        body.extend_from_slice(&width.to_le_bytes());
-        body.extend_from_slice(&height.to_le_bytes());
-        body.extend_from_slice(&version.to_le_bytes());
-        body.extend_from_slice(window.rgba());
-        FrameResponse::Pixels(body)
+    }
+
+    /// Serves `GET /window/stream?have=…` after its head is sent: one message per change to the
+    /// watched windows, until `write` fails or the stream stops. Each message is a length
+    /// (`u32` little-endian) and a [`FrameResponse::Pixels`] body; an empty one every
+    /// [`FRAMES_WAIT`] finds a client that has gone. Unlike [`Self::frames`], no new request
+    /// sits between frames.
+    pub(crate) fn stream_frames(
+        &self,
+        mut have: Vec<(WindowId, u64)>,
+        mut write: impl FnMut(&[u8]) -> std::io::Result<()>,
+    ) {
+        while !self.shared.stopped.load(Ordering::Acquire) {
+            let mut message = vec![0; 4];
+            self.wait_for_frames(&mut have, FRAMES_WAIT, &mut message);
+            let length = u32::try_from(message.len() - 4).unwrap_or(u32::MAX);
+            message[..4].copy_from_slice(&length.to_le_bytes());
+            if write(&message).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Waits up to `wait` for a window in `have` to draw past its version there, then appends
+    /// what changed in each such window to `body` and moves its version in `have` to the one
+    /// sent. Returns whether anything was appended.
+    fn wait_for_frames(
+        &self,
+        have: &mut [(WindowId, u64)],
+        wait: Duration,
+        body: &mut Vec<u8>,
+    ) -> bool {
+        let deadline = Instant::now() + wait;
+        let start = body.len();
+        let mut state = self.shared.lock();
+        loop {
+            state.frames_since(have, body);
+            if body.len() > start {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.shared.stopped.load(Ordering::Acquire) {
+                return false;
+            }
+            state = self
+                .shared
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// The windows a frames request watches and the version of each the client has drawn (0 for
+/// none), from `have=<id>.<version>,…` in `query`. `None` when malformed or too many.
+pub(crate) fn parse_watched(query: Option<&str>) -> Option<Vec<(WindowId, u64)>> {
+    let have: Vec<(WindowId, u64)> = query
+        .into_iter()
+        .flat_map(|query| query.split('&'))
+        .find_map(|pair| pair.strip_prefix("have="))
+        .unwrap_or_default()
+        .split(',')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let (id, version) = entry.split_once('.')?;
+            Some((WindowId(id.parse().ok()?), version.parse().ok()?))
+        })
+        .collect::<Option<_>>()?;
+    (have.len() <= MAX_WATCHED_WINDOWS).then_some(have)
+}
+
+/// Appends `window`'s frame holding `rects` at `version` to a [`FrameResponse::Pixels`] body.
+fn write_frame(body: &mut Vec<u8>, window: &StreamedWindow, version: u64, rects: &[Rect]) {
+    let [width, height] = window.size().map(|side| u32::try_from(side).unwrap_or(0));
+    let pixels: usize = rects
+        .iter()
+        .map(|rect| RECT_HEADER_BYTES + usize::from(rect.width) * usize::from(rect.height) * 4)
+        .sum();
+    body.reserve(4 + FRAME_HEADER_BYTES + pixels);
+    body.extend_from_slice(&window.info().id.0.to_le_bytes());
+    body.extend_from_slice(&width.to_le_bytes());
+    body.extend_from_slice(&height.to_le_bytes());
+    body.extend_from_slice(&version.to_le_bytes());
+    // At most `MAX_REPLY_RECTS`, or one.
+    body.extend_from_slice(&u32::try_from(rects.len()).unwrap_or(u32::MAX).to_le_bytes());
+    for &rect in rects {
+        for side in [rect.x, rect.y, rect.width, rect.height] {
+            body.extend_from_slice(&side.to_le_bytes());
+        }
+        window.copy_rect(rect, body);
     }
 }
 
@@ -283,6 +411,7 @@ impl Shared {
             let message = ServerMessage::read_from(&mut reader, &mut buffer)
                 .map_err(|error| error.to_string())?;
             self.lock().apply(&message)?;
+            self.changed.notify_all();
         }
         Ok(())
     }
@@ -296,6 +425,41 @@ impl Shared {
     )
 )]
 impl State {
+    /// Appends to a [`FrameResponse::Pixels`] `body` each window in `have` that drew past the
+    /// version there, and moves that version to the one appended. A window that is gone or has
+    /// not drawn yet is skipped.
+    fn frames_since(&self, have: &mut [(WindowId, u64)], body: &mut Vec<u8>) {
+        let Some(connection) = &self.connection else {
+            return;
+        };
+        for (id, have) in have.iter_mut() {
+            let (id, held) = (*id, *have);
+            let (Some(window), Some(log)) = (connection.client.window(id), self.frames.get(&id))
+            else {
+                continue;
+            };
+            let version = log.version();
+            if held == version {
+                continue;
+            }
+            let [width, height] = window.size();
+            let whole = Rect {
+                x: 0,
+                y: 0,
+                width: u16::try_from(width).unwrap_or(u16::MAX),
+                height: u16::try_from(height).unwrap_or(u16::MAX),
+            };
+            let area = |rect: &Rect| usize::from(rect.width) * usize::from(rect.height);
+            let rects = log
+                .changes_since(held)
+                // Past half the window, one whole-window copy is smaller than the pieces.
+                .filter(|rects| rects.iter().map(area).sum::<usize>() * 2 < area(&whole))
+                .unwrap_or_else(|| vec![whole]);
+            write_frame(body, window, version, &rects);
+            *have = version;
+        }
+    }
+
     fn apply(&mut self, message: &ServerMessage) -> Result<(), String> {
         let connection = self.connection.as_mut().ok_or("not connected")?;
         connection
@@ -304,14 +468,20 @@ impl State {
             .map_err(|error| error.to_string())?;
         match message {
             ServerMessage::Frame(frame) => {
-                // Only this connection's pixels are served, so the dirty list is not needed;
-                // draining it keeps it from growing.
-                if let Some(window) = connection.client.window_mut(frame.window) {
-                    window.take_dirty();
-                }
-                if frame.complete {
-                    self.version += 1;
-                    self.frames.insert(frame.window, self.version);
+                // A frame can arrive in several messages; its dirty rectangles add up until the
+                // last one.
+                if frame.complete
+                    && let Some(window) = connection.client.window_mut(frame.window)
+                {
+                    self.frame_count += 1;
+                    let size = window.size();
+                    self.frames
+                        .entry(frame.window)
+                        .or_insert_with(|| FrameLog {
+                            size,
+                            frames: VecDeque::new(),
+                        })
+                        .push(self.frame_count, size, window.take_dirty());
                 }
             }
             ServerMessage::WindowList(_)
@@ -548,8 +718,6 @@ pub(super) struct WindowView {
     /// The plug-in slot whose editor this is.
     rack_id: Option<String>,
     slot_id: Option<String>,
-    /// Pixel version for `/window/<id>/frame?have=`; 0 until the first frame.
-    version: u64,
 }
 
 #[derive(Serialize)]
@@ -587,7 +755,7 @@ impl Host {
         WindowList {
             windows: windows
                 .into_iter()
-                .map(|ListedWindow { info, version }| {
+                .map(|info| {
                     let slot = self.editor_slot(&info).map(|(rack, slot)| {
                         let rack = &model.racks[rack];
                         (rack.id.0.clone(), rack.slots[slot].id.0.clone())
@@ -607,7 +775,6 @@ impl Host {
                         parent_id: info.transient_for.map(|parent| parent.0),
                         rack_id,
                         slot_id,
-                        version,
                     }
                 })
                 .collect(),
@@ -671,10 +838,7 @@ impl Host {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        os::unix::net::UnixListener,
-        time::{Duration, Instant},
-    };
+    use std::{os::unix::net::UnixListener, time::Duration};
 
     use sp_window_stream::{
         ClientId, ClientMessage, FrameUpdate, InputEvent, PROTOCOL_VERSION, PointerButton,
@@ -792,80 +956,193 @@ mod tests {
         assert!(!is_decoration(&info(1, "Toolbar", 615, 20)));
     }
 
-    /// A streamer on a temporary socket sends one 2x1 window; its frame is served once, then
-    /// skipped while the client already has that version.
-    #[test]
-    fn frames_are_served_once_per_version() {
-        let directory =
-            std::env::temp_dir().join(format!("sp-window-bridge-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).expect("temp dir");
+    /// A [`WindowStream`] connected to a streamer socket in `directory`, and that socket's
+    /// streamer end, past the engine's greeting.
+    fn connect_to_fake_streamer(
+        directory: &std::path::Path,
+    ) -> (WindowStream, std::os::unix::net::UnixStream) {
+        std::fs::create_dir_all(directory).expect("temp dir");
         let socket = directory.join("windows.sock");
         let _ = std::fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket).expect("listen");
-        let stream = WindowStream::connect(socket.clone()).expect("bridge");
+        let stream = WindowStream::connect(socket).expect("bridge");
         let (mut server, _) = listener.accept().expect("bridge connects");
-        let mut buffer = Vec::new();
         assert!(matches!(
-            ClientMessage::read_from(&mut server, &mut buffer),
+            ClientMessage::read_from(&mut server, &mut Vec::new()),
             Ok(ClientMessage::Hello { .. })
         ));
-        // B, G, R, X per pixel: red then blue.
-        let bgrx = [0, 0, 255, 0, 255, 0, 0, 0];
-        let tile = TileEncoder::new()
-            .expect("encoder")
-            .encode(&bgrx, 8, tile_grid(2, 1).next().expect("one tile"))
+        (stream, server)
+    }
+
+    /// Window 9's whole 4x1 frame, from `bgrx` (B, G, R, X per pixel).
+    fn window_9_frame(encoder: &mut TileEncoder, sequence: u64, bgrx: &[u8]) -> ServerMessage {
+        let tile = encoder
+            .encode(bgrx, 16, tile_grid(4, 1).next().expect("one tile"))
             .expect("tile");
+        ServerMessage::Frame(FrameUpdate {
+            window: WindowId(9),
+            sequence,
+            width: 4,
+            height: 1,
+            keyframe: sequence == 1,
+            complete: true,
+            tiles: vec![tile],
+        })
+    }
+
+    /// The stream sends window 9 whole, then only the pixel that changed: it tracks the version
+    /// it sent, so the client never asks again.
+    #[test]
+    fn stream_sends_each_change_as_it_happens() {
+        let directory =
+            std::env::temp_dir().join(format!("sp-window-stream-{}", std::process::id()));
+        let (stream, mut server) = connect_to_fake_streamer(&directory);
+        let mut encoder = TileEncoder::new().expect("encoder");
+        let mut bgrx = [0, 0, 255, 0, 255, 0, 0, 0].repeat(2);
         for message in [
             ServerMessage::Welcome {
                 version: PROTOCOL_VERSION,
                 client: ClientId(1),
             },
-            ServerMessage::WindowList(vec![info(9, "Installer", 2, 1)]),
-            ServerMessage::Frame(FrameUpdate {
-                window: WindowId(9),
-                sequence: 1,
-                width: 2,
-                height: 1,
-                keyframe: true,
-                complete: true,
-                tiles: vec![tile],
-            }),
+            ServerMessage::WindowList(vec![info(9, "Installer", 4, 1)]),
+            window_9_frame(&mut encoder, 1, &bgrx),
         ] {
             message.write_to(&mut server).expect("send");
         }
-        let path = "/window/9/frame";
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let body = loop {
-            if let FrameResponse::Pixels(body) = stream.frame(path, None) {
-                break body;
-            }
-            assert!(Instant::now() < deadline, "the frame never arrived");
-            std::thread::sleep(Duration::from_millis(5));
+        let (sender, messages) = std::sync::mpsc::channel::<Vec<u8>>();
+        let streaming = {
+            let stream = stream.clone();
+            let have = super::parse_watched(Some("have=9.0")).expect("valid");
+            std::thread::spawn(move || {
+                stream.stream_frames(have, |message| {
+                    sender
+                        .send(message.to_vec())
+                        .map_err(|_| std::io::ErrorKind::BrokenPipe.into())
+                });
+            })
         };
-        let version = u64::from_le_bytes(body[8..16].try_into().expect("8 bytes"));
-        assert_eq!(&body[..8], &[2, 0, 0, 0, 1, 0, 0, 0], "width 2, height 1");
+        // Skips heartbeats, then checks the length prefix and returns the body.
+        let next = || loop {
+            let message = messages
+                .recv_timeout(Duration::from_secs(3))
+                .expect("a message");
+            let length = u32::from_le_bytes(message[..4].try_into().expect("4 bytes"));
+            assert_eq!(length as usize, message.len() - 4);
+            if length > 0 {
+                break message[4..].to_vec();
+            }
+        };
+        let whole = next();
         assert_eq!(
-            &body[FRAME_HEADER_BYTES..],
-            &[255, 0, 0, 255, 0, 0, 255, 255],
-            "opaque RGBA"
+            whole.len(),
+            4 + FRAME_HEADER_BYTES + 8 + 16,
+            "window 9 whole"
         );
-        assert_eq!(stream.version(), version, "the frame was the last change");
+        bgrx[8..12].copy_from_slice(&[0, 255, 0, 0]);
+        window_9_frame(&mut encoder, 2, &bgrx)
+            .write_to(&mut server)
+            .expect("send");
         assert_eq!(
-            stream.frame(path, Some(&format!("have={version}"))),
+            &next()[20..],
+            &[1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 1, 0, 0, 255, 0, 255],
+            "one 1x1 rectangle at (2, 0): the green pixel"
+        );
+
+        stream.stop();
+        drop(messages);
+        streaming.join().expect("the stream ends once stopped");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A streamer on a temporary socket sends one 4x1 window, then changes one pixel. A waiting
+    /// request gets the first frame whole as soon as it arrives; a client holding it waits for
+    /// the second and gets only that pixel.
+    #[test]
+    fn frames_wait_for_a_draw_and_send_only_what_changed() {
+        let directory =
+            std::env::temp_dir().join(format!("sp-window-bridge-{}", std::process::id()));
+        let (stream, mut server) = connect_to_fake_streamer(&directory);
+        let mut encoder = TileEncoder::new().expect("encoder");
+        let mut frame = |sequence, bgrx: &[u8]| window_9_frame(&mut encoder, sequence, bgrx);
+        // B, G, R, X per pixel: red, blue, red, blue.
+        let mut bgrx = [0, 0, 255, 0, 255, 0, 0, 0].repeat(2);
+        for message in [
+            ServerMessage::Welcome {
+                version: PROTOCOL_VERSION,
+                client: ClientId(1),
+            },
+            ServerMessage::WindowList(vec![info(9, "Installer", 4, 1)]),
+            frame(1, &bgrx),
+        ] {
+            message.write_to(&mut server).expect("send");
+        }
+        let path = "/window/frames";
+        let wait = Duration::from_secs(2);
+        let pixels = |response| match response {
+            FrameResponse::Pixels(body) => body,
+            other => panic!("expected pixels, got {other:?}"),
+        };
+        let body = pixels(stream.frames(path, Some("have=9.0"), wait));
+        let first = u64::from_le_bytes(body[12..20].try_into().expect("8 bytes"));
+        assert_eq!(
+            &body[..12],
+            &[9, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0],
+            "window 9, 4x1"
+        );
+        assert_eq!(&body[20..24], &[1, 0, 0, 0], "one rectangle");
+        assert_eq!(
+            &body[4 + FRAME_HEADER_BYTES..],
+            [
+                [0, 0, 0, 0, 4, 0, 1, 0].as_slice(),
+                &[255, 0, 0, 255, 0, 0, 255, 255].repeat(2)
+            ]
+            .concat(),
+            "the whole window as opaque RGBA"
+        );
+        let held = format!("have=9.{first}");
+        assert_eq!(
+            stream.frames(path, Some(&held), Duration::ZERO),
             FrameResponse::Unchanged
         );
-        assert!(matches!(
-            stream.frame(path, Some(&format!("have={}", version - 1))),
-            FrameResponse::Pixels(_)
-        ));
+        let list_version = stream.version();
+
+        // The third pixel turns green while a client holding the first frame waits.
+        let waiting = {
+            let stream = stream.clone();
+            let held = held.clone();
+            std::thread::spawn(move || stream.frames(path, Some(&held), wait))
+        };
+        bgrx[8..12].copy_from_slice(&[0, 255, 0, 0]);
+        frame(2, &bgrx).write_to(&mut server).expect("send");
+        let body = pixels(waiting.join().expect("waiting request"));
         assert_eq!(
-            stream.frame("/window/8/frame", None),
-            FrameResponse::NotFound
+            &body[20..],
+            &[1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 1, 0, 0, 255, 0, 255],
+            "one 1x1 rectangle at (2, 0): the green pixel"
         );
         assert_eq!(
-            stream.frame("/window/x/frame", None),
-            FrameResponse::NotFound
+            stream.version(),
+            list_version,
+            "frames leave the list version"
         );
+        assert!(
+            matches!(
+                stream.frames(path, Some(&format!("have=9.{}", first - 1)), Duration::ZERO),
+                FrameResponse::Pixels(body) if body.len() == 4 + FRAME_HEADER_BYTES + 8 + 16
+            ),
+            "an unknown version gets the whole window"
+        );
+        assert_eq!(
+            stream.frames(path, Some("have=8.0"), Duration::ZERO),
+            FrameResponse::Unchanged,
+            "a window that is gone never draws"
+        );
+        for (path, query) in [("/window/9/frame", "have=9.0"), (path, "have=9")] {
+            assert_eq!(
+                stream.frames(path, Some(query), Duration::ZERO),
+                FrameResponse::NotFound
+            );
+        }
 
         stream.stop();
         let _ = std::fs::remove_dir_all(&directory);

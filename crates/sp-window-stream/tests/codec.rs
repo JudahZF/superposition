@@ -354,9 +354,36 @@ fn client_decodes_keyframes_and_partial_updates() {
     let window = client.window_mut(W).unwrap();
     assert_eq!(window.rgba(), expected(&image));
     assert_eq!(window.take_dirty(), vec![rect]);
+    let mut pixels = Vec::new();
+    window.copy_rect(rect, &mut pixels);
+    assert_eq!(pixels, [0xab, 0xab, 0xab, 255].repeat(64 * 64));
+
+    // The whole tile is resent, but only the 3x2 pixels that changed in it are dirty.
+    for y in 10..12 {
+        let at = (y * usize::from(width) + 70) * 4;
+        image[at..at + 3 * 4].fill(0x12);
+    }
+    let tile = TileEncoder::new()
+        .unwrap()
+        .encode(&image, usize::from(width) * 4, rect)
+        .unwrap();
+    let update = FrameUpdate {
+        sequence: 3,
+        keyframe: false,
+        tiles: vec![tile],
+        ..keyframe(width, height, &image)
+    };
+    client.apply(&ServerMessage::Frame(update)).unwrap();
+    let window = client.window_mut(W).unwrap();
+    assert_eq!(window.rgba(), expected(&image));
     assert_eq!(
-        window.copy_rect(rect),
-        [0xab, 0xab, 0xab, 255].repeat(64 * 64)
+        window.take_dirty(),
+        vec![Rect {
+            x: 70,
+            y: 10,
+            width: 3,
+            height: 2
+        }]
     );
 
     let corrupt = Tile {

@@ -1,6 +1,6 @@
 import * as React from "react";
 import {
-  fetchWindowFrame,
+  watchWindowFrames,
   windowInputSender,
   type StreamedPointerButton,
 } from "@/engine/windowStream";
@@ -17,67 +17,46 @@ const PAGE_PIXELS = 400;
  * One streamed window (a plug-in editor, installer or dialog on the engine's private display),
  * drawn on a canvas at its own pixel size and shrunk to fit its container, never enlarged.
  *
- * Pixels are refetched only when `version` moves (from `window.list`). Pointer, wheel and
- * keyboard input go back to the window in its own pixel coordinates; click the canvas to give it
- * the keyboard. Printable keys travel as text unless Ctrl, Alt or Meta is held.
+ * Pixels arrive as the window draws, only the ones that changed since the last drawn frame.
+ * Pointer, wheel and keyboard input go back to the window in its own pixel coordinates; click the
+ * canvas to give it the keyboard. Printable keys travel as text unless Ctrl, Alt or Meta is held.
  */
 export function StreamedWindow({
   windowId,
-  version,
   title,
   className,
 }: {
   windowId: number;
-  version: number;
   /** Accessible name, such as the window title. */
   title?: string;
   className?: string;
 }) {
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
-  const wanted = React.useRef(version);
   const send = React.useMemo(() => windowInputSender(windowId), [windowId]);
 
-  const fetchFrames = React.useRef(() => {});
-
-  // Frames: one fetch at a time, repeated until the newest wanted version is drawn. A slow
-  // fetch is never aborted by a newer version, so a busy window cannot starve its picture.
-  React.useEffect(() => {
-    let drawn: number | undefined;
-    let fetching = false;
-    let alive = true;
-    const run = async () => {
-      if (fetching) return;
-      fetching = true;
-      try {
-        while (alive && (drawn ?? 0) < wanted.current) {
-          const frame = await fetchWindowFrame(windowId, drawn);
-          const canvas = canvasRef.current;
-          if (!alive || !frame || !canvas) break;
-          if (canvas.width !== frame.width) canvas.width = frame.width;
-          if (canvas.height !== frame.height) canvas.height = frame.height;
-          canvas
-            .getContext("2d")
-            ?.putImageData(new ImageData(frame.pixels, frame.width, frame.height), 0, 0);
-          drawn = frame.version;
+  React.useEffect(
+    () =>
+      watchWindowFrames(windowId, (frame) => {
+        const canvas = canvasRef.current;
+        if (!canvas) return false;
+        // Resizing clears the canvas, so only a whole-window frame may follow it.
+        if (canvas.width !== frame.width || canvas.height !== frame.height) {
+          const whole = frame.rects.some(
+            (rect) => rect.width === frame.width && rect.height === frame.height,
+          );
+          if (!whole) return false;
+          canvas.width = frame.width;
+          canvas.height = frame.height;
         }
-      } catch {
-        // The next version change retries.
-      } finally {
-        fetching = false;
-      }
-    };
-    fetchFrames.current = () => void run();
-    fetchFrames.current();
-    return () => {
-      alive = false;
-      fetchFrames.current = () => {};
-    };
-  }, [windowId]);
-
-  React.useEffect(() => {
-    wanted.current = version;
-    fetchFrames.current();
-  }, [version]);
+        const context = canvas.getContext("2d");
+        if (!context) return false;
+        for (const rect of frame.rects) {
+          context.putImageData(new ImageData(rect.pixels, rect.width, rect.height), rect.x, rect.y);
+        }
+        return true;
+      }),
+    [windowId],
+  );
 
   /** Maps a client position to window pixels through the canvas's CSS scale. */
   const local = React.useCallback((clientX: number, clientY: number) => {

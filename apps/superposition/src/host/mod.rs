@@ -18,7 +18,7 @@ mod tests;
 mod tunnel;
 mod windows;
 
-pub(crate) use windows::{FrameResponse, WindowStream};
+pub(crate) use windows::{FRAMES_WAIT, FrameResponse, WindowStream, parse_watched};
 
 use std::{
     collections::{BTreeMap, BTreeSet},

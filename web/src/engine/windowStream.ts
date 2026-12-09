@@ -2,13 +2,16 @@
  * Typed client for streamed windows (`apps/superposition/src/host/windows.rs`).
  *
  * On Linux, plug-in editors, Windows installers and licence managers draw on the engine's private
- * display. The engine streams their pixels; this client lists the windows, fetches their frames
+ * display. The engine streams their pixels; this client lists the windows, receives their frames
  * as raw RGBA, and sends input back.
  *
- * Poll `meters` as usual. When `windowsVersion` moves, call {@link listWindows}. A window's
- * `version` moves when its pixels change; {@link fetchWindowFrame} then gets them. Frames never
- * travel as JSON: the desktop window reads them from the `spwin` URI scheme, a browser or
- * `--connect` window from the serving engine's `GET /window/<id>/frame`.
+ * Poll `meters` as usual. When `windowsVersion` moves, call {@link listWindows}. For pixels,
+ * {@link watchWindowFrames} keeps one connection open for every shown window: the engine sends
+ * frames on it the moment a window draws, with only the pixels that changed since the version
+ * each has drawn. Frames never travel as JSON. A browser or `--connect` window reads them from the
+ * serving engine's `GET /window/stream`, the desktop window from the same stream on the engine's
+ * token-guarded loopback port. Without that port, the desktop falls back to its `spwin` URI
+ * scheme's `GET /window/frames`, one waiting request per reply.
  */
 
 import { useSyncExternalStore } from "react";
@@ -32,8 +35,6 @@ export interface StreamedWindowInfo {
   /** The plug-in slot whose editor this is; `null` for installers, dialogs and popups. */
   rackId: string | null;
   slotId: string | null;
-  /** Moves when the pixels change; 0 until the first frame. */
-  version: number;
 }
 
 export type StreamedPointerButton = "left" | "middle" | "right" | "back" | "forward";
@@ -57,7 +58,7 @@ declare module "./hostApi" {
     "window.close": { params: { windowId: number }; result: null };
   }
   interface Meters {
-    /** Moves when streamed windows open, change, close, or draw. */
+    /** Moves when streamed windows open, change, or close; not when they draw. */
     windowsVersion: number;
   }
 }
@@ -73,6 +74,8 @@ export async function closeWindow(windowId: number): Promise<void> {
 interface FrameTransportWindow {
   __TAURI_INTERNALS__?: { convertFileSrc?: (path: string, protocol?: string) => string };
   __SUPERPOSITION_TRANSPORT__?: "http";
+  /** The desktop engine's loopback `/window/stream` URL, with its token; `null` without one. */
+  __SUPERPOSITION_FRAME_STREAM__?: string | null;
 }
 
 /** The frame endpoint's origin: the `spwin` scheme in the desktop window, else same-origin. */
@@ -84,45 +87,207 @@ function frameOrigin(): string {
   return convert ? convert("", "spwin").replace(/\/$/, "") : "";
 }
 
-export function windowFrameUrl(windowId: number, have?: number): string {
-  const query = have === undefined ? "" : `?have=${have}`;
-  return `${frameOrigin()}/window/${windowId}/frame${query}`;
+/**
+ * Where frames stream from: the desktop engine's loopback port or the serving engine. `null`
+ * means the `spwin` scheme, which cannot stream and answers one waiting request at a time.
+ */
+function frameStreamUrl(): string | null {
+  const host = window as Window & FrameTransportWindow;
+  if (host.__SUPERPOSITION_FRAME_STREAM__) return host.__SUPERPOSITION_FRAME_STREAM__;
+  return frameOrigin() === "" ? "/window/stream" : null;
 }
 
-export interface WindowFrame {
+/** Changed pixels at (`x`, `y`) in the window. */
+export interface WindowFrameRect {
+  x: number;
+  y: number;
   width: number;
   height: number;
-  version: number;
-  /** Opaque RGBA8 rows, top to bottom; ready for `ImageData`. */
+  /** `width * height` opaque RGBA8 pixels, rows top to bottom; ready for `ImageData`. */
   pixels: Uint8ClampedArray<ArrayBuffer>;
 }
 
-/** Width `u32`, height `u32`, version `u64`, little-endian. */
-const FRAME_HEADER_BYTES = 16;
+export interface WindowFrame {
+  windowId: number;
+  width: number;
+  height: number;
+  version: number;
+  /**
+   * What changed since the version the request named, drawn over it in order. Without a usable
+   * version this is one rectangle covering the whole window.
+   */
+  rects: WindowFrameRect[];
+}
+
+/** Window ID `u32`, then width `u32`, height `u32`, version `u64`, rectangle count `u32`. */
+const FRAME_HEADER_BYTES = 24;
+/** x, y, width, height, each `u16` little-endian. */
+const RECT_HEADER_BYTES = 8;
+/** Wait after a failed frame request before the next. */
+const FRAME_RETRY_MS = 250;
 
 /**
- * Fetches a window's pixels. Resolves `null` when `have` is already current (204) or the window
- * is gone (404).
+ * Asks for what changed in each window since the version `have` maps it to (0: none). The engine
+ * holds the request until one of them draws, or about a second (then this resolves `[]`).
  */
-export async function fetchWindowFrame(
-  windowId: number,
-  have?: number,
+export async function fetchWindowFrames(
+  have: ReadonlyMap<number, number>,
   signal?: AbortSignal,
-): Promise<WindowFrame | null> {
-  const response = await fetch(windowFrameUrl(windowId, have), { signal, cache: "no-store" });
-  if (response.status === 204 || response.status === 404) return null;
-  if (!response.ok) throw new Error(`window ${windowId} frame failed with HTTP ${response.status}`);
-  const buffer = await response.arrayBuffer();
-  if (buffer.byteLength < FRAME_HEADER_BYTES) throw new Error(`window ${windowId} frame is truncated`);
-  const header = new DataView(buffer, 0, FRAME_HEADER_BYTES);
-  const width = header.getUint32(0, true);
-  const height = header.getUint32(4, true);
-  const version = Number(header.getBigUint64(8, true));
-  const pixels = new Uint8ClampedArray(buffer, FRAME_HEADER_BYTES);
-  if (pixels.length !== width * height * 4) {
-    throw new Error(`window ${windowId} frame does not match its ${width}x${height} size`);
+): Promise<WindowFrame[]> {
+  const query = [...have].map(([windowId, version]) => `${windowId}.${version}`).join(",");
+  const response = await fetch(`${frameOrigin()}/window/frames?have=${query}`, {
+    signal,
+    cache: "no-store",
+  });
+  if (response.status === 204) return [];
+  if (!response.ok) throw new Error(`window frames failed with HTTP ${response.status}`);
+  return parseFrames(await response.arrayBuffer());
+}
+
+function parseFrames(buffer: ArrayBuffer): WindowFrame[] {
+  const view = new DataView(buffer);
+  const frames: WindowFrame[] = [];
+  let at = 0;
+  while (at < buffer.byteLength) {
+    if (at + FRAME_HEADER_BYTES > buffer.byteLength) throw new Error("window frames are truncated");
+    const windowId = view.getUint32(at, true);
+    const width = view.getUint32(at + 4, true);
+    const height = view.getUint32(at + 8, true);
+    const version = Number(view.getBigUint64(at + 12, true));
+    const count = view.getUint32(at + 20, true);
+    at += FRAME_HEADER_BYTES;
+    const rects: WindowFrameRect[] = [];
+    for (let index = 0; index < count; index += 1) {
+      if (at + RECT_HEADER_BYTES > buffer.byteLength) break;
+      const [x, y, w, h] = [0, 2, 4, 6].map((offset) => view.getUint16(at + offset, true));
+      at += RECT_HEADER_BYTES;
+      const bytes = w * h * 4;
+      if (w === 0 || h === 0 || x + w > width || y + h > height || at + bytes > buffer.byteLength) {
+        break;
+      }
+      rects.push({ x, y, width: w, height: h, pixels: new Uint8ClampedArray(buffer, at, bytes) });
+      at += bytes;
+    }
+    if (rects.length !== count) {
+      throw new Error(`window ${windowId} frame does not match its ${width}x${height} size`);
+    }
+    frames.push({ windowId, width, height, version, rects });
   }
-  return { width, height, version, pixels };
+  return frames;
+}
+
+/**
+ * Draws a frame. Returns `false` when it could not, such as changed pixels for a canvas of another
+ * size; the next request then asks for the whole window.
+ */
+export type FrameDrawer = (frame: WindowFrame) => boolean;
+
+interface FrameWatcher {
+  windowId: number;
+  /** The version drawn; 0 for none. */
+  have: number;
+  draw: FrameDrawer;
+}
+
+const watchers = new Set<FrameWatcher>();
+let frameRequests: AbortController | null = null;
+
+/**
+ * Calls `draw` with each new frame of `windowId` until the returned function is called. Every
+ * watched window shares one connection, restarted when the set changes.
+ */
+export function watchWindowFrames(windowId: number, draw: FrameDrawer): () => void {
+  const watcher: FrameWatcher = { windowId, have: 0, draw };
+  watchers.add(watcher);
+  restartFrameRequests();
+  return () => {
+    watchers.delete(watcher);
+    restartFrameRequests();
+  };
+}
+
+function restartFrameRequests(): void {
+  frameRequests?.abort();
+  frameRequests = watchers.size > 0 ? new AbortController() : null;
+  if (frameRequests) void requestFrames(frameRequests.signal);
+}
+
+async function requestFrames(signal: AbortSignal): Promise<void> {
+  while (!signal.aborted) {
+    try {
+      const streamUrl = frameStreamUrl();
+      if (streamUrl) await streamFrames(streamUrl, signal);
+      else drawFrames(await fetchWindowFrames(watchedVersions(), signal));
+    } catch {
+      if (signal.aborted) return;
+      await new Promise((resolve) => setTimeout(resolve, FRAME_RETRY_MS));
+    }
+  }
+}
+
+/** The drawn version of each watched window. A window shown twice asks from its older copy. */
+function watchedVersions(): Map<number, number> {
+  const have = new Map<number, number>();
+  for (const { windowId, have: version } of watchers) {
+    have.set(windowId, Math.min(have.get(windowId) ?? version, version));
+  }
+  return have;
+}
+
+/** Draws each frame for its watchers. Returns `false` when one could not draw. */
+function drawFrames(frames: readonly WindowFrame[]): boolean {
+  let drewAll = true;
+  for (const frame of frames) {
+    for (const watcher of watchers) {
+      if (watcher.windowId !== frame.windowId) continue;
+      const drew = watcher.draw(frame);
+      watcher.have = drew ? frame.version : 0;
+      drewAll &&= drew;
+    }
+  }
+  return drewAll;
+}
+
+/**
+ * Reads `GET /window/stream` at `url`: messages of a `u32` length and a frames body (empty ones keep the
+ * stream alive), each sent the moment a window draws. The engine tracks what it sent, so when a
+ * frame cannot be drawn this returns, and the next stream asks for that window whole.
+ */
+async function streamFrames(url: string, signal: AbortSignal): Promise<void> {
+  const query = [...watchedVersions()].map(([windowId, version]) => `${windowId}.${version}`);
+  const separator = url.includes("?") ? "&" : "?";
+  const response = await fetch(`${url}${separator}have=${query.join(",")}`, {
+    signal,
+    cache: "no-store",
+  });
+  if (!response.ok || !response.body) {
+    throw new Error(`window stream failed with HTTP ${response.status}`);
+  }
+  const reader = response.body.getReader();
+  try {
+    let pending = new Uint8Array(0);
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error("the window stream ended");
+      if (pending.length === 0) {
+        pending = value;
+      } else {
+        const joined = new Uint8Array(pending.length + value.length);
+        joined.set(pending);
+        joined.set(value, pending.length);
+        pending = joined;
+      }
+      while (pending.length >= 4) {
+        const length = new DataView(pending.buffer, pending.byteOffset, 4).getUint32(0, true);
+        if (pending.length < 4 + length) break;
+        const body = pending.slice(4, 4 + length).buffer;
+        pending = pending.subarray(4 + length);
+        if (length > 0 && !drawFrames(parseFrames(body))) return;
+      }
+    }
+  } finally {
+    void reader.cancel().catch(() => undefined);
+  }
 }
 
 /**
