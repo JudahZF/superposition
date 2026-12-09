@@ -125,6 +125,8 @@ const FRAME_HEADER_BYTES = 24;
 const RECT_HEADER_BYTES = 8;
 /** Wait after a failed frame request before the next. */
 const FRAME_RETRY_MS = 250;
+/** Most windows one frames request may name; the engine refuses more (`MAX_WATCHED_WINDOWS`). */
+const MAX_WATCHED_WINDOWS = 64;
 
 /**
  * Asks for what changed in each window since the version `have` maps it to (0: none). The engine
@@ -209,15 +211,20 @@ export function watchWindowFrames(windowId: number, draw: FrameDrawer): () => vo
 function restartFrameRequests(): void {
   frameRequests?.abort();
   frameRequests = watchers.size > 0 ? new AbortController() : null;
-  if (frameRequests) void requestFrames(frameRequests.signal);
+  if (!frameRequests) return;
+  const ids = [...new Set([...watchers].map(({ windowId }) => windowId))];
+  for (let at = 0; at < ids.length; at += MAX_WATCHED_WINDOWS) {
+    void requestFrames(new Set(ids.slice(at, at + MAX_WATCHED_WINDOWS)), frameRequests.signal);
+  }
 }
 
-async function requestFrames(signal: AbortSignal): Promise<void> {
+/** Keeps the windows in `group` drawing until `signal` aborts. */
+async function requestFrames(group: ReadonlySet<number>, signal: AbortSignal): Promise<void> {
   while (!signal.aborted) {
     try {
       const streamUrl = frameStreamUrl();
-      if (streamUrl) await streamFrames(streamUrl, signal);
-      else drawFrames(await fetchWindowFrames(watchedVersions(), signal));
+      if (streamUrl) await streamFrames(streamUrl, group, signal);
+      else drawFrames(await fetchWindowFrames(watchedVersions(group), signal));
     } catch {
       if (signal.aborted) return;
       await new Promise((resolve) => setTimeout(resolve, FRAME_RETRY_MS));
@@ -225,10 +232,11 @@ async function requestFrames(signal: AbortSignal): Promise<void> {
   }
 }
 
-/** The drawn version of each watched window. A window shown twice asks from its older copy. */
-function watchedVersions(): Map<number, number> {
+/** The drawn version of each watched window in `group`. A window shown twice asks from its older copy. */
+function watchedVersions(group: ReadonlySet<number>): Map<number, number> {
   const have = new Map<number, number>();
   for (const { windowId, have: version } of watchers) {
+    if (!group.has(windowId)) continue;
     have.set(windowId, Math.min(have.get(windowId) ?? version, version));
   }
   return have;
@@ -253,8 +261,12 @@ function drawFrames(frames: readonly WindowFrame[]): boolean {
  * stream alive), each sent the moment a window draws. The engine tracks what it sent, so when a
  * frame cannot be drawn this returns, and the next stream asks for that window whole.
  */
-async function streamFrames(url: string, signal: AbortSignal): Promise<void> {
-  const query = [...watchedVersions()].map(([windowId, version]) => `${windowId}.${version}`);
+async function streamFrames(
+  url: string,
+  group: ReadonlySet<number>,
+  signal: AbortSignal,
+): Promise<void> {
+  const query = [...watchedVersions(group)].map(([windowId, version]) => `${windowId}.${version}`);
   const separator = url.includes("?") ? "&" : "?";
   const response = await fetch(`${url}${separator}have=${query.join(",")}`, {
     signal,
@@ -265,25 +277,37 @@ async function streamFrames(url: string, signal: AbortSignal): Promise<void> {
   }
   const reader = response.body.getReader();
   try {
-    let pending = new Uint8Array(0);
+    const messageLength = (bytes: Uint8Array) =>
+      4 + new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
+    // Chunks wait unjoined until the next message is whole, so a large frame is copied once,
+    // not once per chunk.
+    let chunks: Uint8Array[] = [];
+    let buffered = 0;
+    let needed = 4;
     for (;;) {
       const { done, value } = await reader.read();
       if (done) throw new Error("the window stream ended");
-      if (pending.length === 0) {
-        pending = value;
-      } else {
-        const joined = new Uint8Array(pending.length + value.length);
-        joined.set(pending);
-        joined.set(value, pending.length);
-        pending = joined;
+      chunks.push(value);
+      buffered += value.length;
+      if (buffered < needed) continue;
+      let pending = chunks[0];
+      if (chunks.length > 1) {
+        pending = new Uint8Array(buffered);
+        let at = 0;
+        for (const chunk of chunks) {
+          pending.set(chunk, at);
+          at += chunk.length;
+        }
       }
-      while (pending.length >= 4) {
-        const length = new DataView(pending.buffer, pending.byteOffset, 4).getUint32(0, true);
-        if (pending.length < 4 + length) break;
-        const body = pending.slice(4, 4 + length).buffer;
-        pending = pending.subarray(4 + length);
-        if (length > 0 && !drawFrames(parseFrames(body))) return;
+      while (pending.length >= 4 && pending.length >= messageLength(pending)) {
+        const length = messageLength(pending);
+        const body = pending.slice(4, length).buffer;
+        pending = pending.subarray(length);
+        if (length > 4 && !drawFrames(parseFrames(body))) return;
       }
+      chunks = pending.length > 0 ? [pending] : [];
+      buffered = pending.length;
+      needed = pending.length >= 4 ? messageLength(pending) : 4;
     }
   } finally {
     void reader.cancel().catch(() => undefined);

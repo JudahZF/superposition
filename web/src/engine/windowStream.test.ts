@@ -66,13 +66,32 @@ describe("windowStream", () => {
       const frame = frameBytes(9, version, [0, 255, 0, 255]);
       return [frame.length, 0, 0, 0, ...frame];
     };
-    // A heartbeat, then two frames, the first split across chunks.
-    const bytes = [0, 0, 0, 0, ...message(7), ...message(8)];
-    push(bytes.slice(0, 10));
-    push(bytes.slice(10));
+    // A heartbeat, then two frames: the first a byte per chunk, the second with a heartbeat in its chunk.
+    const bytes = [0, 0, 0, 0, ...message(7)];
+    for (const byte of bytes) push([byte]);
+    push([...message(8), 0, 0, 0, 0]);
     await vi.waitFor(() => expect(drawn).toEqual([7, 8]));
     stop();
     expect(urls).toHaveLength(1);
+  });
+
+  it("splits more windows than the engine takes per request across requests", async () => {
+    const requests: { url: string; signal: AbortSignal }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>((url, init) => {
+        const signal = init?.signal ?? new AbortController().signal;
+        requests.push({ url: String(url), signal });
+        return new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("aborted"))));
+      }),
+    );
+    const stops = Array.from({ length: 65 }, (_, windowId) => watchWindowFrames(windowId, () => true));
+    // Each watch restarts the requests; only the last ones stay open.
+    const open = () => requests.filter(({ signal }) => !signal.aborted);
+    await vi.waitFor(() => expect(open()).toHaveLength(2));
+    const named = open().map(({ url }) => (new URL(url, "http://x").searchParams.get("have") ?? "").split(",").length);
+    for (const stop of stops) stop();
+    expect(named).toEqual([64, 1]);
   });
 
   it("streams the desktop's frames from the engine's loopback port when it has one", async () => {
