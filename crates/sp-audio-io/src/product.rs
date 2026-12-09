@@ -32,31 +32,6 @@ use crate::{
 
 const PRODUCT_CONTROL_CAPACITY: usize = 64;
 
-fn input_meter(samples: &[f32], frames: usize) -> RackMeterSnapshot {
-    let mut peak = [0.0_f32; 2];
-    let mut sum_squares = [0.0_f32; 2];
-    let mut clipped = false;
-    for frame in samples[..frames * 2].chunks_exact(2) {
-        for channel in 0..2 {
-            let sample = if frame[channel].is_finite() {
-                frame[channel]
-            } else {
-                0.0
-            };
-            peak[channel] = peak[channel].max(sample.abs());
-            sum_squares[channel] += sample * sample;
-            clipped |= sample.abs() >= 1.0;
-        }
-    }
-    RackMeterSnapshot {
-        peak,
-        rms: sum_squares.map(|sum| {
-            (sum / f32::from(u16::try_from(frames).expect("bounded callback frame count"))).sqrt()
-        }),
-        clipped,
-    }
-}
-
 #[derive(Clone, Copy)]
 enum ProductCommand {
     TriggerScene(usize),
@@ -1632,7 +1607,8 @@ impl ProductRenderer {
             return RenderDisposition::Silence;
         }
         // Every rack hears the same stereo input here, so it is metered once.
-        let snapshot = input_meter(input, frames);
+        // A non-finite input sample counts as silence.
+        let snapshot = sp_engine::stereo_meter::<true>(input, frames);
         for rack in 0..self.mixer.prepared_graph().rack_count() {
             self.telemetry.input_racks[rack].publish(snapshot);
             self.ui_input_meters[rack].publish(&self.telemetry.ui_input_racks[rack], snapshot);
@@ -1733,7 +1709,7 @@ impl ProductRenderer {
                 }
                 None => destination.fill(0.0),
             }
-            let snapshot = input_meter(destination, frames);
+            let snapshot = sp_engine::stereo_meter::<true>(destination, frames);
             self.telemetry.input_racks[rack].publish(snapshot);
             self.ui_input_meters[rack].publish(&self.telemetry.ui_input_racks[rack], snapshot);
         }

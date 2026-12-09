@@ -451,6 +451,14 @@ impl RealtimeRackMixer {
                         out[channel] += lane[0];
                     }
                 }
+                // The common route: the lane's own layout, so the whole block adds at once.
+                PhysicalChannels::Stereo { left: 0, right: 1 }
+                    if output_channels == MIX_CHANNELS =>
+                {
+                    for (out, sample) in output[..samples].iter_mut().zip(post_fader) {
+                        *out += *sample;
+                    }
+                }
                 PhysicalChannels::Stereo { left, right } => {
                     let (left, right) = (usize::from(left), usize::from(right));
                     for (out, lane) in frames_out.zip(frames_in) {
@@ -459,7 +467,7 @@ impl RealtimeRackMixer {
                     }
                 }
             }
-            let snapshot = meter(post_fader, frames);
+            let snapshot = stereo_meter::<false>(post_fader, frames);
             self.rack_meters[rack_index].publish(snapshot);
         }
         self.output_meter.publish(physical_output_meter(
@@ -509,10 +517,11 @@ impl RealtimeRackMixer {
             for (out, sample) in output[..samples].iter_mut().zip(post_fader) {
                 *out += *sample;
             }
-            let snapshot = meter(post_fader, frames);
+            let snapshot = stereo_meter::<false>(post_fader, frames);
             self.rack_meters[rack_index].publish(snapshot);
         }
-        self.output_meter.publish(meter(&output[..samples], frames));
+        self.output_meter
+            .publish(stereo_meter::<false>(&output[..samples], frames));
         Ok(activation)
     }
 
@@ -723,31 +732,109 @@ fn check_physical_channels(
     }
 }
 
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "frame counts are bounded far below f32 precision limits"
-)]
-fn meter(samples: &[f32], frames: usize) -> RackMeterSnapshot {
-    let mut peak = [0.0_f32; 2];
-    let mut sum = [0.0_f32; 2];
-    let mut clipped = false;
-    for frame in samples[..frames * 2].chunks_exact(2) {
-        for channel in 0..2 {
-            let sample = frame[channel];
-            let abs = sample.abs();
-            peak[channel] = peak[channel].max(abs);
-            sum[channel] += sample * sample;
-            clipped |= sample.is_finite() && abs >= 1.0;
+/// Accumulator lanes of [`MeterAccumulator`]: interleaved stereo, so even lanes are left and
+/// odd lanes right. Independent lanes let the compiler use SIMD; one running sum per channel
+/// cannot, because float addition may not be reordered. Sixteen hide the add latency.
+const METER_LANES: usize = 16;
+
+/// Peak, RMS and clipping of interleaved stereo, fed a chunk at a time.
+///
+/// With `FINITE_ONLY`, a NaN or infinite sample counts as silence everywhere. Without it, an
+/// infinite sample sets the peak and a non-finite one poisons the RMS, but only finite samples
+/// clip.
+struct MeterAccumulator<const FINITE_ONLY: bool> {
+    peak: [f32; METER_LANES],
+    finite_peak: [f32; METER_LANES],
+    sum: [f32; METER_LANES],
+}
+
+impl<const FINITE_ONLY: bool> MeterAccumulator<FINITE_ONLY> {
+    const fn new() -> Self {
+        Self {
+            peak: [0.0; METER_LANES],
+            finite_peak: [0.0; METER_LANES],
+            sum: [0.0; METER_LANES],
         }
     }
-    RackMeterSnapshot {
-        peak,
-        rms: [
-            (sum[0] / frames as f32).sqrt(),
-            (sum[1] / frames as f32).sqrt(),
-        ],
-        clipped,
+
+    /// One chunk: straight-line code over fixed lanes, which the compiler turns into SIMD.
+    #[inline]
+    #[allow(
+        clippy::needless_range_loop,
+        reason = "one lane index walks four parallel arrays; this shape vectorizes"
+    )]
+    fn add_chunk(&mut self, chunk: &[f32; METER_LANES]) {
+        for lane in 0..METER_LANES {
+            let sample = chunk[lane];
+            let finite = if sample.is_finite() { sample } else { 0.0 };
+            let counted = if FINITE_ONLY { finite } else { sample };
+            // `x > peak` rather than `f32::max`: both skip NaN, but this is one SIMD max.
+            let level = counted.abs();
+            self.peak[lane] = if level > self.peak[lane] {
+                level
+            } else {
+                self.peak[lane]
+            };
+            if !FINITE_ONLY {
+                let level = finite.abs();
+                self.finite_peak[lane] = if level > self.finite_peak[lane] {
+                    level
+                } else {
+                    self.finite_peak[lane]
+                };
+            }
+            self.sum[lane] += counted * counted;
+        }
     }
+
+    /// A partial chunk, zero-padded: silence changes neither a peak nor a sum.
+    fn add_tail(&mut self, tail: &[f32]) {
+        let mut chunk = [0.0; METER_LANES];
+        chunk[..tail.len()].copy_from_slice(tail);
+        self.add_chunk(&chunk);
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "frame counts are bounded far below f32 precision limits"
+    )]
+    fn finish(&self, frames: usize) -> RackMeterSnapshot {
+        let channel = |lanes: &[f32; METER_LANES], fold: fn(f32, f32) -> f32| {
+            [0, 1].map(|channel| {
+                lanes
+                    .iter()
+                    .skip(channel)
+                    .step_by(MIX_CHANNELS)
+                    .copied()
+                    .reduce(fold)
+                    .unwrap_or(0.0)
+            })
+        };
+        let peak = channel(&self.peak, f32::max);
+        let finite_peak = if FINITE_ONLY {
+            peak
+        } else {
+            channel(&self.finite_peak, f32::max)
+        };
+        RackMeterSnapshot {
+            peak,
+            rms: channel(&self.sum, |a, b| a + b).map(|sum| (sum / frames as f32).sqrt()),
+            clipped: finite_peak.iter().any(|&peak| peak >= 1.0),
+        }
+    }
+}
+
+/// Peak, RMS and clipping of the first `frames` interleaved stereo frames of `samples`. See
+/// [`MeterAccumulator`] for `FINITE_ONLY`.
+#[must_use]
+pub fn stereo_meter<const FINITE_ONLY: bool>(samples: &[f32], frames: usize) -> RackMeterSnapshot {
+    let mut meter = MeterAccumulator::<FINITE_ONLY>::new();
+    let (chunks, tail) = samples[..frames * MIX_CHANNELS].as_chunks::<METER_LANES>();
+    for chunk in chunks {
+        meter.add_chunk(chunk);
+    }
+    meter.add_tail(tail);
+    meter.finish(frames)
 }
 
 #[allow(
@@ -755,6 +842,9 @@ fn meter(samples: &[f32], frames: usize) -> RackMeterSnapshot {
     reason = "frame counts are bounded far below f32 precision limits"
 )]
 fn physical_output_meter(samples: &[f32], channels: usize, frames: usize) -> RackMeterSnapshot {
+    if channels == MIX_CHANNELS {
+        return stereo_meter::<false>(samples, frames);
+    }
     let mut peaks = [0.0_f32; 64];
     let mut sums = [0.0_f32; 64];
     let mut clipped = false;
@@ -883,7 +973,7 @@ pub mod realtime_allocation_guard {
 mod tests {
     use super::{
         JOIN_FADE_FRAMES, MAX_DRY_DELAY_FRAMES, MAX_MIX_FRAMES, MIX_CHANNELS, MixError,
-        RackAudioSource, RealtimeRackMixer, WET_RECOVERY_BLOCKS,
+        RackAudioSource, RealtimeRackMixer, WET_RECOVERY_BLOCKS, stereo_meter,
     };
     use crate::{FallbackReason, GateOutcome, PreparedGraph};
     use sp_model::{
@@ -1482,5 +1572,45 @@ mod tests {
                 .unwrap();
         }
         assert!(out[0] > 0.0);
+    }
+
+    /// Five frames: the remainder past the SIMD lanes is metered too. Non-finite samples
+    /// never clip; `FINITE_ONLY` meters them as silence, otherwise infinity sets the peak and
+    /// poisons the RMS.
+    #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "every expected value is a sum of powers of two, so exact"
+    )]
+    fn stereo_meter_handles_remainders_and_non_finite_samples() {
+        let samples = [0.5, -0.25, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, -0.75];
+        let meter = stereo_meter::<false>(&samples, 5);
+        assert_eq!(meter.peak, [1.0, 0.75]);
+        assert!(meter.clipped, "a full-scale sample clips");
+        let rms = |squares: f32| (squares / 5.0).sqrt();
+        assert_eq!(meter.rms, [rms(0.25 + 1.0 + 0.0625), rms(0.0625 + 0.5625)]);
+
+        let hot = [0.5, f32::INFINITY, f32::NAN, 0.25];
+        let meter = stereo_meter::<false>(&hot, 2);
+        assert_eq!(
+            meter.peak,
+            [0.5, f32::INFINITY],
+            "NaN is skipped, infinity peaks"
+        );
+        assert!(!meter.clipped, "only finite samples clip");
+        assert!(
+            meter
+                .rms
+                .iter()
+                .all(|rms| rms.is_nan() || rms.is_infinite())
+        );
+
+        let meter = stereo_meter::<true>(&hot, 2);
+        assert_eq!(meter.peak, [0.5, 0.25]);
+        assert!(!meter.clipped);
+        assert_eq!(
+            meter.rms,
+            [(0.25_f32 / 2.0).sqrt(), (0.0625_f32 / 2.0).sqrt()]
+        );
     }
 }
