@@ -1,5 +1,6 @@
 //! Remote operation: `--serve` runs the engine without a window and serves the web UI, the
-//! host API (`POST /api/call`), and streamed window frames (`GET /window/<id>/frame`) over
+//! host API (`POST /api/call`), and streamed window frames (`GET /window/stream`, or
+//! `GET /window/frames` one reply at a time) over
 //! loopback HTTP; `--connect` opens an unprivileged Tauri 3 +
 //! CEF window on a served engine, whose UI then calls that API over HTTP.
 //!
@@ -25,13 +26,15 @@ use sp_session::SessionController;
 
 use crate::{
     ProductRuntime, default_application_support, default_session_root,
-    host::{self, FrameResponse, HostHandle, WindowStream},
+    host::{self, FRAMES_WAIT, FrameResponse, HostHandle, WindowStream, parse_watched},
 };
 
 /// Default HTTP port for `--serve` and `--connect`.
 pub(crate) const DEFAULT_PORT: u16 = 48_220;
 
 const MAX_CONCURRENT_HTTP_CLIENTS: usize = 32;
+/// How often `--serve` checks whether a signal asked it to stop.
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Whether these arguments select a remote mode.
 pub(crate) fn is_remote(arguments: &[String]) -> bool {
@@ -306,16 +309,116 @@ fn call_allowed(request: &HttpRequest) -> bool {
         && loopback_host(request)
 }
 
-/// `GET /window/<id>/frame[?have=<version>]`: see [`WindowStream::frame`]. Without CORS
-/// headers, only same-origin pages can read the pixels.
-fn window_frame(windows: Option<&WindowStream>, request: &HttpRequest) -> (&'static str, Vec<u8>) {
+/// `GET /window/frames?have=…`: see [`WindowStream::frames`]; it may wait for a frame. Without
+/// CORS headers, only same-origin pages can read the pixels.
+fn window_frames(windows: Option<&WindowStream>, request: &HttpRequest) -> (&'static str, Vec<u8>) {
     let response = windows.map_or(FrameResponse::NotFound, |windows| {
-        windows.frame(&request.path, request.query.as_deref())
+        windows.frames(&request.path, request.query.as_deref(), FRAMES_WAIT)
     });
     match response {
         FrameResponse::Pixels(body) => ("200 OK", body),
         FrameResponse::Unchanged => ("204 No Content", Vec::new()),
         FrameResponse::NotFound => ("404 Not Found", Vec::new()),
+    }
+}
+
+/// `GET /window/stream?have=…`: see [`WindowStream::stream_frames`]. The body has no length; it
+/// ends when the connection closes. `extra_headers` (each ending in CRLF) go in the head.
+fn window_stream(
+    mut stream: TcpStream,
+    windows: Option<&WindowStream>,
+    request: &HttpRequest,
+    extra_headers: &str,
+) {
+    let (Some(windows), Some(have)) = (windows, parse_watched(request.query.as_deref())) else {
+        respond(&mut stream, "404 Not Found", TEXT, b"not found\n");
+        return;
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\n{extra_headers}Connection: close\r\n\r\n"
+    );
+    if stream.write_all(head.as_bytes()).is_ok() {
+        windows.stream_frames(have, |message| stream.write_all(message));
+    }
+}
+
+/// Serves `GET /window/stream` to the desktop window on a loopback port, since its `spwin`
+/// scheme cannot stream. Only requests carrying the secret token in the returned URL are
+/// answered, so another local process cannot read the pixels without it.
+pub(crate) fn serve_desktop_window_stream(windows: WindowStream) -> Result<String, String> {
+    let mut secret = [0_u8; 16];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut random| random.read_exact(&mut secret))
+        .map_err(|error| format!("cannot make a window stream token: {error}"))?;
+    let token = format!("{:032x}", u128::from_le_bytes(secret));
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .map_err(|error| format!("cannot open the window stream port: {error}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| format!("cannot read the window stream port: {error}"))?
+        .port();
+    let url = format!("http://127.0.0.1:{port}/window/stream?token={token}");
+    let active_clients = Arc::new(AtomicUsize::new(0));
+    std::thread::Builder::new()
+        .name("sp-window-stream-http".to_owned())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if active_clients.fetch_add(1, Ordering::Relaxed) >= MAX_CONCURRENT_HTTP_CLIENTS {
+                    active_clients.fetch_sub(1, Ordering::Relaxed);
+                    continue;
+                }
+                let (windows, token, active) =
+                    (windows.clone(), token.clone(), Arc::clone(&active_clients));
+                let spawned = std::thread::Builder::new()
+                    .name("sp-window-stream-client".to_owned())
+                    .spawn(move || {
+                        desktop_window_stream(stream, &windows, &token);
+                        active.fetch_sub(1, Ordering::Relaxed);
+                    });
+                if spawned.is_err() {
+                    active_clients.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        })
+        .map_err(|error| format!("cannot start the window stream server: {error}"))?;
+    Ok(url)
+}
+
+/// One request to [`serve_desktop_window_stream`]'s port.
+fn desktop_window_stream(mut stream: TcpStream, windows: &WindowStream, token: &str) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let Some(request) = read_request(&mut stream) else {
+        return;
+    };
+    let given = request
+        .query
+        .iter()
+        .flat_map(|query| query.split('&'))
+        .find_map(|pair| pair.strip_prefix("token="))
+        .unwrap_or_default();
+    // Compares every byte, so the time taken does not tell how much of a guess was right.
+    let token_matches = given.len() == token.len()
+        && given
+            .bytes()
+            .zip(token.bytes())
+            .fold(0, |differ, (a, b)| differ | (a ^ b))
+            == 0;
+    if request.method == "GET"
+        && request.path == "/window/stream"
+        && token_matches
+        && loopback_host(&request)
+    {
+        // The desktop page's origin is the app's scheme, not this port; the token is the guard.
+        window_stream(
+            stream,
+            Some(windows),
+            &request,
+            "Access-Control-Allow-Origin: *\r\n",
+        );
+    } else {
+        respond(&mut stream, "404 Not Found", TEXT, b"not found\n");
     }
 }
 
@@ -364,6 +467,9 @@ fn handle_http(
     windows: Option<&WindowStream>,
 ) {
     let _ = stream.set_nonblocking(false);
+    // `respond` writes the head and the body separately; without this the body waits for the
+    // head's ACK, which a waiting `/window/frames` reply would add to every frame.
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let Some(request) = read_request(&mut stream) else {
@@ -376,9 +482,12 @@ fn handle_http(
             respond(&mut stream, status, JSON, &body);
         }
         ("POST", "/api/call") => respond(&mut stream, "403 Forbidden", TEXT, b"forbidden\n"),
+        ("GET", "/window/stream") if loopback_host(&request) => {
+            window_stream(stream, windows, &request, "");
+        }
         ("GET", path) if path.starts_with("/window/") => {
             if loopback_host(&request) {
-                let (status, body) = window_frame(windows, &request);
+                let (status, body) = window_frames(windows, &request);
                 respond(&mut stream, status, "application/octet-stream", &body);
             } else {
                 respond(&mut stream, "403 Forbidden", TEXT, b"forbidden\n");
@@ -416,9 +525,6 @@ fn serve(arguments: &[String]) -> Result<(), String> {
     let files = Arc::new(load_web_files(&resolved_web_dir)?);
     let listener = TcpListener::bind(bind)
         .map_err(|error| format!("cannot bind remote server on {bind}: {error}"))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|error| format!("cannot configure remote socket: {error}"))?;
     let addr = listener
         .local_addr()
         .map_err(|error| format!("cannot inspect bound address: {error}"))?;
@@ -427,6 +533,20 @@ fn serve(arguments: &[String]) -> Result<(), String> {
     for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&stop))
             .map_err(|error| format!("cannot handle signals: {error}"))?;
+    }
+    // `accept` blocks, so every request is taken at once; signals do not interrupt it, so this
+    // thread connects once a stop is requested to wake it.
+    {
+        let stop = Arc::clone(&stop);
+        std::thread::Builder::new()
+            .name("sp-http-stop".to_owned())
+            .spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(STOP_POLL_INTERVAL);
+                }
+                let _ = TcpStream::connect(addr);
+            })
+            .map_err(|error| format!("cannot start the stop watcher: {error}"))?;
     }
     let host_thread = host::spawn(
         controller,
@@ -463,9 +583,6 @@ fn serve(arguments: &[String]) -> Result<(), String> {
                 if spawn_result.is_err() {
                     active_clients.fetch_sub(1, Ordering::Relaxed);
                 }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(16));
             }
             Err(error) => break Err(format!("remote accept failed: {error}")),
         }
@@ -551,7 +668,45 @@ fn connect(arguments: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_PORT, ServeOptions, parse_connect_url};
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+    };
+
+    use super::{DEFAULT_PORT, ServeOptions, parse_connect_url, serve_desktop_window_stream};
+    use crate::host::WindowStream;
+
+    /// The desktop's loopback stream answers only requests that carry its token.
+    #[test]
+    fn desktop_window_stream_needs_its_token() {
+        let socket = std::env::temp_dir().join(format!("sp-no-streamer-{}", std::process::id()));
+        let windows = WindowStream::connect(socket).expect("window stream");
+        let url = serve_desktop_window_stream(windows.clone()).expect("serve");
+        let (origin, token) = url
+            .strip_prefix("http://")
+            .and_then(|rest| rest.split_once("/window/stream?token="))
+            .expect("a loopback stream URL");
+        let head = |target: &str| {
+            let mut stream = TcpStream::connect(origin).expect("connect");
+            write!(stream, "GET {target} HTTP/1.1\r\nHost: {origin}\r\n\r\n").expect("send");
+            let mut head = [0_u8; 12];
+            stream.read_exact(&mut head).expect("status line");
+            String::from_utf8_lossy(&head).into_owned()
+        };
+        assert_eq!(
+            head(&format!("/window/stream?token={token}&have=")),
+            "HTTP/1.1 200"
+        );
+        let wrong = format!("{}0", &token[1..]);
+        for target in [
+            "/window/stream?have=".to_owned(),
+            format!("/window/stream?token={wrong}&have="),
+            format!("/window/frames?token={token}&have="),
+        ] {
+            assert_eq!(head(&target), "HTTP/1.1 404", "{target}");
+        }
+        windows.stop();
+    }
 
     #[test]
     fn serve_defaults_to_loopback_and_rejects_public_bind_and_pair() {

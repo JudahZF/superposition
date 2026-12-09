@@ -11,7 +11,7 @@ pub use realtime::{
     JOIN_FADE_FRAMES, MAX_DRY_DELAY_FRAMES, MAX_MIX_FRAMES, MAX_TRANSITION_FRAMES,
     MIN_TRANSITION_FRAMES, MIX_CHANNELS, MixError, MixerLane, RackAudioSource, RackMeterSnapshot,
     RackSettings, RealtimeRackMixer, SidechainSources, WET_RECOVERY_BLOCKS, lane_permutation,
-    permute_lanes,
+    permute_lanes, stereo_meter,
 };
 
 use sp_model::{

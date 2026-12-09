@@ -133,17 +133,16 @@ impl StreamedWindow {
         kept
     }
 
-    /// Copies `rect` out of the framebuffer as tightly packed RGBA8, for a partial texture upload.
-    /// `rect` must lie inside the window, as the rectangles from [`Self::take_dirty`] do.
-    pub fn copy_rect(&self, rect: Rect) -> Vec<u8> {
+    /// Appends `rect` from the framebuffer to `out` as tightly packed RGBA8, for a partial
+    /// upload. `rect` must lie inside the window, as the rectangles from [`Self::take_dirty`] do.
+    pub fn copy_rect(&self, rect: Rect, out: &mut Vec<u8>) {
         let stride = usize::from(self.width) * 4;
         let row_bytes = usize::from(rect.width) * 4;
-        let mut out = Vec::with_capacity(row_bytes * usize::from(rect.height));
+        out.reserve(row_bytes * usize::from(rect.height));
         for row in usize::from(rect.y)..usize::from(rect.y) + usize::from(rect.height) {
             let start = row * stride + usize::from(rect.x) * 4;
             out.extend_from_slice(&self.rgba[start..start + row_bytes]);
         }
-        out
     }
 }
 
@@ -260,19 +259,45 @@ impl WindowStreamClient {
                     }
                 }
             }
+            // BGRX to opaque RGBA in place: a branch-free loop the compiler vectorizes.
+            for pixel in self.scratch.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+                pixel[3] = 255;
+            }
+            // A tile is resent whole, but a meter or cursor in it often moves only a few of its
+            // pixels. Rows compare as whole slices; only a changed row is searched and copied.
             let row_bytes = usize::from(rect.width) * 4;
+            let mut changed: Option<Rect> = None;
             for (row, src) in self.scratch.chunks_exact(row_bytes).enumerate() {
                 let start = (usize::from(rect.y) + row) * stride + usize::from(rect.x) * 4;
-                for (dst, bgrx) in window.rgba[start..start + row_bytes]
-                    .chunks_exact_mut(4)
-                    .zip(src.chunks_exact(4))
-                {
-                    dst.copy_from_slice(&[bgrx[2], bgrx[1], bgrx[0], 255]);
+                let dst = &mut window.rgba[start..start + row_bytes];
+                if dst == src {
+                    continue;
                 }
+                let differs = |(a, b): (&[u8], &[u8])| a != b;
+                let pixels = || dst.chunks_exact(4).zip(src.chunks_exact(4));
+                // The rows differ, so both searches find a pixel.
+                let first = pixels().position(differs).unwrap_or(0);
+                let last = pixels().rposition(differs).unwrap_or(0);
+                dst.copy_from_slice(src);
+                let span = sub_rect(rect, first, row, last - first + 1, 1);
+                changed = Some(changed.map_or(span, |c| c.union(span)));
             }
-            window.dirty.push(rect);
+            window.dirty.extend(changed);
         }
         Ok(())
+    }
+}
+
+/// The part of `tile` at pixel offset (`x`, `y`) inside it, `width` by `height`.
+fn sub_rect(tile: Rect, x: usize, y: usize, width: usize, height: usize) -> Rect {
+    // Each offset and extent lies inside the tile, whose edges fit in u16.
+    let narrow = |value: usize| u16::try_from(value).expect("inside a u16 tile");
+    Rect {
+        x: tile.x + narrow(x),
+        y: tile.y + narrow(y),
+        width: narrow(width),
+        height: narrow(height),
     }
 }
 

@@ -355,7 +355,7 @@ struct Meters {
     cpu_load: Option<f32>,
     deadline_misses: Option<u64>,
     racks: Vec<RackMeter>,
-    /// Moves when streamed windows open, change, close, or draw; refetch `window.list` then.
+    /// Moves when streamed windows open, change, or close; refetch `window.list` then.
     windows_version: u64,
 }
 
@@ -599,7 +599,7 @@ fn reply(value: impl Serialize) -> Result<Value, String> {
 }
 
 /// Methods that never move the revision: reads, and input to streamed windows (whose changes
-/// show in `windowsVersion` instead).
+/// show in `windowsVersion` and `/window/frames` instead).
 const READS: [&str; 5] = [
     "snapshot",
     "meters",

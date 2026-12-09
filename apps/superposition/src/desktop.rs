@@ -1,7 +1,9 @@
 //! Tauri 3 + Chromium (CEF) desktop shell hosting the Superposition web UI (`web/dist`). The
 //! UI reaches the host through one IPC command, `host_call`, which runs a
-//! [`crate::host`] API method, and reads streamed window pixels from the `spwin` URI scheme
-//! (`/window/<id>/frame`; CEF serves it as `http://spwin.localhost`).
+//! [`crate::host`] API method. It reads streamed window pixels from a token-guarded loopback
+//! port ([`crate::remote::serve_desktop_window_stream`]), whose URL it finds in
+//! `window.__SUPERPOSITION_FRAME_STREAM__`, or else from the `spwin` URI scheme
+//! (`/window/frames`; CEF serves it as `http://spwin.localhost`).
 
 #![allow(
     clippy::needless_pass_by_value,
@@ -14,7 +16,7 @@ use tauri::http::{self, HeaderValue, StatusCode, header};
 
 use crate::{
     ProductRuntime,
-    host::{self, FrameResponse, HostHandle, WindowStream},
+    host::{self, FRAMES_WAIT, FrameResponse, HostHandle, WindowStream},
 };
 
 /// The URI scheme that serves streamed window frames to the desktop UI.
@@ -42,14 +44,15 @@ async fn host_call(
         .map_err(|error| format!("host call did not finish: {error}"))?
 }
 
-/// Answers `GET spwin://…/window/<id>/frame[?have=<version>]`. The scheme is a different origin
-/// from the app's own, so the response allows any origin; only this window's pages reach it.
-fn window_frame(
+/// Answers `GET spwin://…/window/frames?have=…` ([`WindowStream::frames`]), which may wait for
+/// a frame. The scheme is a different origin from the app's own, so the response allows any
+/// origin; only this window's pages reach it.
+fn window_frames(
     windows: Option<&WindowStream>,
     request: &http::Request<Vec<u8>>,
 ) -> http::Response<Vec<u8>> {
     let response = windows.map_or(FrameResponse::NotFound, |windows| {
-        windows.frame(request.uri().path(), request.uri().query())
+        windows.frames(request.uri().path(), request.uri().query(), FRAMES_WAIT)
     });
     let (status, body) = match response {
         FrameResponse::Pixels(body) => (StatusCode::OK, body),
@@ -78,18 +81,36 @@ pub(crate) fn run(
 ) -> Result<(), String> {
     let host_thread = host::spawn(controller, runtime)?;
     let windows = host_thread.windows();
+    // Without the port the window still gets frames from `spwin`, one request each.
+    let frame_stream = windows.clone().and_then(|windows| {
+        crate::remote::serve_desktop_window_stream(windows)
+            .inspect_err(|error| eprintln!("Superposition: {error}"))
+            .ok()
+    });
+    let frame_stream_script = format!(
+        "window.__SUPERPOSITION_FRAME_STREAM__ = {};",
+        serde_json::Value::from(frame_stream)
+    );
     let app = tauri::Builder::default()
         .runtime(tauri_runtime_cef::Cef::default())
         .manage(host_thread.handle())
-        .register_uri_scheme_protocol(WINDOW_SCHEME, move |_context, request| {
-            window_frame(windows.as_ref(), &request)
-        })
+        .register_asynchronous_uri_scheme_protocol(
+            WINDOW_SCHEME,
+            move |_context, request, responder| {
+                // The request waits for a frame, so it must not hold the browser's thread.
+                let windows = windows.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    responder.respond(window_frames(windows.as_ref(), &request));
+                });
+            },
+        )
         .setup(|app| {
             tauri::WebviewWindowBuilder::new(
                 app,
                 "main",
                 tauri::WebviewUrl::App("index.html".into()),
             )
+            .initialization_script(frame_stream_script)
             .title("Superposition")
             .inner_size(1280.0, 800.0)
             .min_inner_size(960.0, 640.0)

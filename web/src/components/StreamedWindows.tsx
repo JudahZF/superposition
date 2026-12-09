@@ -43,7 +43,6 @@ export function WindowGroup({ root, className }: { root: StreamedWindowInfo; cla
     >
       <StreamedWindow
         windowId={root.id}
-        version={root.version}
         title={root.title}
         className="max-w-none max-h-none"
       />
@@ -55,7 +54,6 @@ export function WindowGroup({ root, className }: { root: StreamedWindowInfo; cla
         >
           <StreamedWindow
             windowId={popup.id}
-            version={popup.version}
             title={popup.title}
             className="max-w-none max-h-none"
           />
