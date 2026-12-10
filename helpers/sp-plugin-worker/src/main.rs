@@ -1386,7 +1386,8 @@ impl EditorHost {
 
     /// Services each open editor's VST3 run loop and its window's events, then waits up to
     /// [`EDITOR_RUN_LOOP_INTERVAL`]. JUCE, VSTGUI, and DPF editors run their own event loops
-    /// only from run-loop callbacks.
+    /// only from run-loop callbacks. The wait is a park: the processing thread unparks the
+    /// loading thread for a request, so a request does not wait for the interval.
     #[cfg(target_os = "linux")]
     fn pump_events(&self) {
         for (slot, open) in &self.windows {
@@ -1395,16 +1396,16 @@ impl EditorHost {
             }
             open.window.pump_events();
         }
-        thread::sleep(EDITOR_RUN_LOOP_INTERVAL);
+        thread::park_timeout(EDITOR_RUN_LOOP_INTERVAL);
     }
 
     /// Dispatches the loading thread's window messages, which drive editors, then waits up to
-    /// [`EDITOR_RUN_LOOP_INTERVAL`].
+    /// [`EDITOR_RUN_LOOP_INTERVAL`]. The wait is a park, as on Linux.
     #[cfg(windows)]
     fn pump_events(&self) {
         let _ = self;
         sp_vst3::win32_editor_window::pump_messages();
-        thread::sleep(EDITOR_RUN_LOOP_INTERVAL);
+        thread::park_timeout(EDITOR_RUN_LOOP_INTERVAL);
     }
 
     fn log_service_stats(&self, reason: &str) {
@@ -1581,6 +1582,9 @@ fn run_production_worker(configuration: ProductionWorkerConfiguration) -> Result
                 if editor_response_tx.send(reply).is_err() {
                     break;
                 }
+                // The processing thread forwards the reply. Wake it, so the reply does not wait
+                // for the next audio block or for the end of an idle wait.
+                let _ = feedback_region.notify_request();
             }
             let mut removed = false;
             while let Ok(mut facade) = retired_rx.try_recv() {
