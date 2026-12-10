@@ -1856,6 +1856,7 @@ fn run_production_processing_thread(
                 &editor_request,
                 &mut audio_policy,
                 clock,
+                last_audio.is_some(),
             )?;
             if let Some(runtime) = runtime.as_mut() {
                 publish_worker_telemetry(region.bank(), runtime);
@@ -1907,6 +1908,10 @@ fn run_production_processing_thread(
 }
 
 #[cfg(feature = "sdk")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one command borrows the processing thread's channel endpoints and scheduling state"
+)]
 fn drain_production_commands(
     endpoint: &mut ProcessingControlEndpoint,
     runtime: &mut Option<Box<ProductionRuntime>>,
@@ -1915,6 +1920,7 @@ fn drain_production_commands(
     editor_request: &LoadingQueue,
     audio_policy: &mut sp_shared_memory_os::AudioThreadPolicy,
     clock: MonotonicClock,
+    audio_running: bool,
 ) -> Result<(), String> {
     let Some(request) = endpoint.try_receive() else {
         return Ok(());
@@ -1968,8 +1974,11 @@ fn drain_production_commands(
     }
     // A request that needs the main thread takes the runtime from this thread until the main
     // thread answers. A main thread that an editor holds (a hung or busy plug-in view) would stop
-    // the rack's blocks for that long: refuse instead, and let the host ask again.
-    if is_main_thread_operation(request.operation())
+    // the rack's blocks for that long: refuse instead, and let the host ask again. With no
+    // block lately there is none to stop, so the request waits for the main thread: a worker
+    // that starts on a loaded machine is configured, not refused.
+    if audio_running
+        && is_main_thread_operation(request.operation())
         && request.operation() != ControlOperation::Shutdown
         && clock.now_ticks().saturating_sub(
             runtime
