@@ -174,7 +174,7 @@ fn main() {
     };
     let Some(startup) = startup else {
         println!(
-            "usage: sp-plugin-worker --worker --bank <shared-memory-bank> --worker-id <id> --rack-index <0..7> --rack-generation <generation> --bank-index <0..1> --bank-generation <generation> --sample-rate <48000|96000> --bundle <path> --class-id <id>\n(control requests on stdin, responses on stdout)"
+            "usage: sp-plugin-worker --worker --bank <shared-memory-bank> --worker-id <id> --rack-index <0..63> --rack-generation <generation> --bank-index <0..1> --bank-generation <generation> --sample-rate <48000|96000> --bundle <path> --class-id <id>\n(control requests on stdin, responses on stdout)"
         );
         return;
     };
@@ -287,12 +287,13 @@ fn parse_production_worker_arguments(
                 if rack_index.is_some() {
                     return Err(duplicate(option));
                 }
+                // Every rack index of the control protocol: a host can run that many racks.
                 rack_index = Some(
                     value
                         .parse::<u8>()
                         .ok()
-                        .filter(|index| *index < 8)
-                        .ok_or("rack index must be an unsigned integer in 0..7")?,
+                        .filter(|index| *index < sp_protocol::control::CONTROL_RACK_COUNT)
+                        .ok_or("rack index must be an unsigned integer in 0..63")?,
                 );
             }
             "--rack-generation" => {
@@ -3176,6 +3177,15 @@ mod tests {
         let mut unsupported_rate = arguments;
         unsupported_rate[14] = "44100";
         assert!(parse_worker_startup(unsupported_rate).is_err());
+
+        // Found in Lambda: the worker took only rack indexes 0 to 7, so the ninth rack of a
+        // host never started. It takes every index of the control protocol.
+        let mut last_rack = arguments;
+        last_rack[6] = "63";
+        assert!(parse_worker_startup(last_rack).is_ok());
+        let mut no_such_rack = arguments;
+        no_such_rack[6] = "64";
+        assert!(parse_worker_startup(no_such_rack).is_err());
 
         assert!(
             parse_worker_startup([
