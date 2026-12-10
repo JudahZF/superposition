@@ -47,6 +47,6 @@ unknown-registry = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # Quanta's own crates for Linux audio (JACK) and Tunnel network audio.
 allow-git = [
-    "ssh://git@origin.cursor.com/judahzf/quanta-audio-io.git",
-    "ssh://git@origin.cursor.com/judahzf/tunnel.git",
+    "https://github.com/JudahZF/quanta-audio-io.git",
+    "https://github.com/JudahZF/tunnel.git",
 ]
