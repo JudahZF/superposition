@@ -104,8 +104,12 @@ MIT cookie, and restarts it on the same display number if it exits.
 `ProcessSupervisor::set_display` gives helper children its `DISPLAY` and
 `XAUTHORITY`, and the software-rendering variables of the Wine processes;
 children never inherit the desktop's `DISPLAY`, `XAUTHORITY`, or
-`WAYLAND_DISPLAY`. The server itself starts without those variables: with them
-its GLX gives an OpenGL editor no picture. Before plug-ins load, the worker creates the ICCCM and EWMH
+`WAYLAND_DISPLAY`. The server itself starts with
+`__EGL_VENDOR_LIBRARY_FILENAMES=/dev/null` instead: its GLX loads Mesa's
+`swrast_dri.so`, which lists its configurations from EGL on the first DRM
+device, and a GPU in runtime resume held that start for seconds. With no EGL
+vendor the server opens no device, starts in about 20 ms, and lists Mesa's fixed
+software configurations, which the clients' software rendering uses. Before plug-ins load, the worker creates the ICCCM and EWMH
 atoms a window manager would; JUCE otherwise names a property with atom 0 on a
 bare server, and Xlib exits the process. The loading thread owns one top-level
 window per open editor and attaches the plug-in view as `X11EmbedWindowID`.
