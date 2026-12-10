@@ -20,16 +20,6 @@ jobs:
       - name: Check out source
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
 
-      - name: Load SSH key for Quanta git dependencies
-        # quanta-audio-io and tunnel are git dependencies on Quanta's SSH remote. Every platform
-        # needs them in the lockfile, so every job fetches them.
-        uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
-        with:
-          ssh-private-key: ${{ secrets.QUANTA_GIT_SSH_KEY }}
-
-      - name: Trust the Quanta git host
-        run: ssh-keyscan origin.cursor.com >> ~/.ssh/known_hosts
-
       - name: Install Rust
         # Pinned to an existing action commit; the requested compiler remains an explicit input.
         uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
@@ -102,16 +92,6 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-
-      - name: Load SSH key for Quanta git dependencies
-        # quanta-audio-io and tunnel are git dependencies on Quanta's SSH remote. Every platform
-        # needs them in the lockfile, so every job fetches them.
-        uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
-        with:
-          ssh-private-key: ${{ secrets.QUANTA_GIT_SSH_KEY }}
-
-      - name: Trust the Quanta git host
-        run: ssh-keyscan origin.cursor.com >> ~/.ssh/known_hosts
 
       - name: Install Nix
         # The dev shell pins Rust, JACK, Xvfb, mingw, and the Wine build Windows plug-ins use.
