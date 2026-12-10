@@ -14,9 +14,9 @@ sp-engine = { path = "../sp-engine" }
 sp-shared-memory-os = { path = "../sp-shared-memory-os" }
 thiserror.workspace = true
 # The same Tunnel revision as Lambda's lambda-host.
-tunnel-types = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "170499eddadac58b36eee0c00e3477c40156fa24" }
-tunnel-host = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "170499eddadac58b36eee0c00e3477c40156fa24" }
-tunnel-device = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "170499eddadac58b36eee0c00e3477c40156fa24" }
+tunnel-types = { git = "https://github.com/JudahZF/tunnel.git", rev = "438f7259d5ef198bd6084b8825ce502e09dd0899" }
+tunnel-host = { git = "https://github.com/JudahZF/tunnel.git", rev = "438f7259d5ef198bd6084b8825ce502e09dd0899" }
+tunnel-device = { git = "https://github.com/JudahZF/tunnel.git", rev = "438f7259d5ef198bd6084b8825ce502e09dd0899" }
 uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]

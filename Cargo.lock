@@ -3663,7 +3663,7 @@ dependencies = [
 [[package]]
 name = "quanta-audio-io"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/quanta-audio-io.git?rev=10b300ab60968af1e8fba79e35ba54b8ab88d796#10b300ab60968af1e8fba79e35ba54b8ab88d796"
+source = "git+https://github.com/JudahZF/quanta-audio-io.git?rev=10b300ab60968af1e8fba79e35ba54b8ab88d796#10b300ab60968af1e8fba79e35ba54b8ab88d796"
 dependencies = [
  "cc",
  "jack",
@@ -5503,7 +5503,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 [[package]]
 name = "tunnel-control"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/tunnel.git?rev=170499eddadac58b36eee0c00e3477c40156fa24#170499eddadac58b36eee0c00e3477c40156fa24"
+source = "git+https://github.com/JudahZF/tunnel.git?rev=438f7259d5ef198bd6084b8825ce502e09dd0899#438f7259d5ef198bd6084b8825ce502e09dd0899"
 dependencies = [
  "chacha20poly1305",
  "hkdf",
@@ -5517,7 +5517,7 @@ dependencies = [
 [[package]]
 name = "tunnel-core"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/tunnel.git?rev=170499eddadac58b36eee0c00e3477c40156fa24#170499eddadac58b36eee0c00e3477c40156fa24"
+source = "git+https://github.com/JudahZF/tunnel.git?rev=438f7259d5ef198bd6084b8825ce502e09dd0899#438f7259d5ef198bd6084b8825ce502e09dd0899"
 dependencies = [
  "tunnel-control",
  "tunnel-media",
@@ -5530,7 +5530,7 @@ dependencies = [
 [[package]]
 name = "tunnel-device"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/tunnel.git?rev=170499eddadac58b36eee0c00e3477c40156fa24#170499eddadac58b36eee0c00e3477c40156fa24"
+source = "git+https://github.com/JudahZF/tunnel.git?rev=438f7259d5ef198bd6084b8825ce502e09dd0899#438f7259d5ef198bd6084b8825ce502e09dd0899"
 dependencies = [
  "mdns-sd",
  "thiserror 2.0.18",
@@ -5547,7 +5547,7 @@ dependencies = [
 [[package]]
 name = "tunnel-host"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/tunnel.git?rev=170499eddadac58b36eee0c00e3477c40156fa24#170499eddadac58b36eee0c00e3477c40156fa24"
+source = "git+https://github.com/JudahZF/tunnel.git?rev=438f7259d5ef198bd6084b8825ce502e09dd0899#438f7259d5ef198bd6084b8825ce502e09dd0899"
 dependencies = [
  "audio_thread_priority",
  "getrandom 0.4.3",
@@ -5567,7 +5567,7 @@ dependencies = [
 [[package]]
 name = "tunnel-media"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/tunnel.git?rev=170499eddadac58b36eee0c00e3477c40156fa24#170499eddadac58b36eee0c00e3477c40156fa24"
+source = "git+https://github.com/JudahZF/tunnel.git?rev=438f7259d5ef198bd6084b8825ce502e09dd0899#438f7259d5ef198bd6084b8825ce502e09dd0899"
 dependencies = [
  "thiserror 2.0.18",
  "tunnel-types",
@@ -5576,7 +5576,7 @@ dependencies = [
 [[package]]
 name = "tunnel-os"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/tunnel.git?rev=170499eddadac58b36eee0c00e3477c40156fa24#170499eddadac58b36eee0c00e3477c40156fa24"
+source = "git+https://github.com/JudahZF/tunnel.git?rev=438f7259d5ef198bd6084b8825ce502e09dd0899#438f7259d5ef198bd6084b8825ce502e09dd0899"
 dependencies = [
  "libc",
  "socket2",
@@ -5586,7 +5586,7 @@ dependencies = [
 [[package]]
 name = "tunnel-product"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/tunnel.git?rev=170499eddadac58b36eee0c00e3477c40156fa24#170499eddadac58b36eee0c00e3477c40156fa24"
+source = "git+https://github.com/JudahZF/tunnel.git?rev=438f7259d5ef198bd6084b8825ce502e09dd0899#438f7259d5ef198bd6084b8825ce502e09dd0899"
 dependencies = [
  "minicbor",
  "thiserror 2.0.18",
@@ -5596,7 +5596,7 @@ dependencies = [
 [[package]]
 name = "tunnel-ptp"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/tunnel.git?rev=170499eddadac58b36eee0c00e3477c40156fa24#170499eddadac58b36eee0c00e3477c40156fa24"
+source = "git+https://github.com/JudahZF/tunnel.git?rev=438f7259d5ef198bd6084b8825ce502e09dd0899#438f7259d5ef198bd6084b8825ce502e09dd0899"
 dependencies = [
  "thiserror 2.0.18",
  "tunnel-types",
@@ -5605,7 +5605,7 @@ dependencies = [
 [[package]]
 name = "tunnel-routing"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/tunnel.git?rev=170499eddadac58b36eee0c00e3477c40156fa24#170499eddadac58b36eee0c00e3477c40156fa24"
+source = "git+https://github.com/JudahZF/tunnel.git?rev=438f7259d5ef198bd6084b8825ce502e09dd0899#438f7259d5ef198bd6084b8825ce502e09dd0899"
 dependencies = [
  "thiserror 2.0.18",
  "tunnel-types",
@@ -5614,7 +5614,7 @@ dependencies = [
 [[package]]
 name = "tunnel-types"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/tunnel.git?rev=170499eddadac58b36eee0c00e3477c40156fa24#170499eddadac58b36eee0c00e3477c40156fa24"
+source = "git+https://github.com/JudahZF/tunnel.git?rev=438f7259d5ef198bd6084b8825ce502e09dd0899#438f7259d5ef198bd6084b8825ce502e09dd0899"
 dependencies = [
  "hmac",
  "minicbor",
