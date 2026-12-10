@@ -50,13 +50,17 @@ pub struct DisplayEnvironment {
 /// Points a child at `display`, or at no display at all.
 ///
 /// Plug-ins must never reach the user's desktop, so the inherited `DISPLAY`, `XAUTHORITY`, and
-/// `WAYLAND_DISPLAY` never pass through.
+/// `WAYLAND_DISPLAY` never pass through. The private display has no GPU, so a child on it
+/// renders in software and does not probe the host's GPU ([`sp_wine::SOFTWARE_RENDERING`]).
+/// The server itself does not get those variables: with them its GLX gives the clients no
+/// picture (an OpenGL editor stays blank).
 pub(crate) fn apply_display(command: &mut Command, display: Option<&DisplayEnvironment>) {
     command.env_remove("WAYLAND_DISPLAY");
     match display {
         Some(display) => command
             .env("DISPLAY", &display.display)
-            .env("XAUTHORITY", &display.authority),
+            .env("XAUTHORITY", &display.authority)
+            .envs(sp_wine::SOFTWARE_RENDERING),
         None => command.env_remove("DISPLAY").env_remove("XAUTHORITY"),
     };
 }
@@ -311,7 +315,8 @@ mod tests {
         assert_eq!(parse_display_number(":1\n"), None);
     }
 
-    /// A child never inherits the user's desktop display, with or without a private one.
+    /// A child never inherits the user's desktop display, with or without a private one, and a
+    /// child on the private display does not probe the host's GPU.
     #[test]
     fn children_reach_only_the_private_display() {
         let environment = |display| {
@@ -337,6 +342,11 @@ mod tests {
             environment(Some(&private)),
             [
                 ("DISPLAY".to_owned(), Some(":7".to_owned())),
+                ("LIBGL_ALWAYS_SOFTWARE".to_owned(), Some("1".to_owned())),
+                (
+                    "VK_LOADER_DRIVERS_SELECT".to_owned(),
+                    Some("lvp_icd*".to_owned())
+                ),
                 ("WAYLAND_DISPLAY".to_owned(), None),
                 (
                     "XAUTHORITY".to_owned(),
