@@ -1772,6 +1772,9 @@ fn run_production_processing_thread(
         .map_err(|error| format!("could not initialize worker scheduling: {error}"))?;
     let mut last_audio = None;
     while !shutdown_requested.load(Ordering::Acquire) {
+        // Snapshot before the reply check and the scan: an editor reply or a publication after
+        // this point invalidates the wait.
+        let wake_sequence = region.request_wake_sequence();
         if let Ok(reply) = editor_response.try_recv() {
             let response = match reply {
                 LoadingReply::Response(response) => response,
@@ -1796,8 +1799,6 @@ fn run_production_processing_thread(
             .header
             .worker_loop_tick
             .store(clock.now_ticks(), Ordering::Release);
-        // Snapshot before scanning: a publication during the scan invalidates the wait.
-        let wake_sequence = region.request_wake_sequence();
         region
             .bank()
             .header
