@@ -2388,8 +2388,13 @@ pub const MAX_QUEUED_EVENTS: usize = 4096;
 const MAX_QUEUED_EVENT_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct HostEventList {
+    /// Change it only through the methods here: they keep `len` equal to its length.
     pub events: Mutex<Vec<PluginEvent>>,
     payload_bytes: AtomicUsize,
+    /// The length of `events`, stored under its lock after each change. An empty list is the
+    /// common case on the audio thread, and reading this skips the lock for it: a reader that
+    /// sees zero acts as if it took the lock just before a concurrent add.
+    len: AtomicUsize,
 }
 
 impl HostEventList {
@@ -2397,13 +2402,18 @@ impl HostEventList {
         Self {
             events: Mutex::new(Vec::with_capacity(MAX_QUEUED_EVENTS)),
             payload_bytes: AtomicUsize::new(0),
+            len: AtomicUsize::new(0),
         }
     }
 
     pub fn clear(&self) {
+        if self.is_empty() {
+            return;
+        }
         match self.events.lock() {
             Ok(mut events) => {
                 events.clear();
+                self.len.store(0, Ordering::Release);
                 self.payload_bytes.store(0, Ordering::Relaxed);
                 log::trace!("HostEventList: Cleared all events");
             }
@@ -2416,8 +2426,12 @@ impl HostEventList {
     /// Move queued events into reusable optional slots for allocation-free chunk routing.
     pub fn take_into_slots(&self, out: &mut Vec<Option<PluginEvent>>) {
         out.clear();
+        if self.is_empty() {
+            return;
+        }
         if let Ok(mut events) = self.events.lock() {
             out.extend(events.drain(..).map(Some));
+            self.len.store(0, Ordering::Release);
             self.payload_bytes.store(0, Ordering::Relaxed);
         }
     }
@@ -2425,6 +2439,10 @@ impl HostEventList {
     /// Replace the queued events with `events`, reusing the existing allocation. Capped like
     /// every other path into the list; the excess is dropped with a warning.
     pub fn reset_with(&self, events: impl IntoIterator<Item = PluginEvent>) {
+        let mut events = events.into_iter().peekable();
+        if events.peek().is_none() {
+            return self.clear();
+        }
         let Ok(mut queued) = self.events.lock() else {
             log::error!("HostEventList: Failed to lock events for reset_with");
             return;
@@ -2447,25 +2465,27 @@ impl HostEventList {
             payload_bytes = next_payload_bytes;
             queued.push(event);
         }
+        self.len.store(queued.len(), Ordering::Release);
         self.payload_bytes.store(payload_bytes, Ordering::Relaxed);
     }
 
     /// True if the list currently holds no events.
     pub fn is_empty(&self) -> bool {
-        self.events
-            .lock()
-            .map(|events| events.is_empty())
-            .unwrap_or(true)
+        self.len.load(Ordering::Acquire) == 0
     }
 
     /// Move each queued event into `f`, leaving the list empty while retaining its backing
     /// allocation. Pointer-backed payloads therefore cross into the output queue without a
     /// second allocation or byte copy on the audio thread.
     pub fn drain_each(&self, mut f: impl FnMut(PluginEvent)) {
+        if self.is_empty() {
+            return;
+        }
         if let Ok(mut events) = self.events.lock() {
             for event in events.drain(..) {
                 f(event);
             }
+            self.len.store(0, Ordering::Release);
             self.payload_bytes.store(0, Ordering::Relaxed);
         }
     }
@@ -2495,6 +2515,7 @@ impl HostEventList {
                     Ordering::Relaxed,
                 );
                 events.push(event);
+                self.len.store(events.len(), Ordering::Release);
                 log::trace!(
                     "HostEventList: Added event via add_event, total count: {}",
                     events.len()
@@ -2528,13 +2549,11 @@ impl Class for HostEventList {
 
 impl IEventListTrait for HostEventList {
     unsafe fn getEventCount(&self) -> i32 {
-        match self.events.lock() {
-            Ok(events) => events.len() as i32,
-            Err(_) => {
-                log::error!("HostEventList: Failed to lock events for getEventCount");
-                0
-            }
+        if self.events.is_poisoned() {
+            log::error!("HostEventList: Failed to lock events for getEventCount");
+            return 0;
         }
+        self.len.load(Ordering::Acquire) as i32
     }
 
     unsafe fn getEvent(&self, index: i32, event: *mut Event) -> i32 {
@@ -2612,6 +2631,7 @@ impl IEventListTrait for HostEventList {
                     Ordering::Relaxed,
                 );
                 events.push(owned);
+                self.len.store(events.len(), Ordering::Release);
                 log::trace!("HostEventList: Added event, total count: {}", events.len());
                 kResultOk
             }

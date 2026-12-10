@@ -9,10 +9,10 @@
 use std::{
     io::{self, Read, Write},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    thread::{self, JoinHandle},
+    thread::{self, JoinHandle, Thread},
     time::{Duration, Instant},
 };
 
@@ -23,8 +23,8 @@ use sp_protocol::control::{
     pipe::{FrameReceiver, FrameWait},
 };
 
-const POLL_INTERVAL: Duration = Duration::from_millis(1);
-/// How long the control thread waits for a request before it checks for shutdown.
+/// How long the control thread waits for a request, or for a reply that it was not woken for,
+/// before it checks for shutdown and the request's deadline.
 const IDLE_INTERVAL: Duration = Duration::from_millis(10);
 const SLOW_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -32,6 +32,8 @@ const SLOW_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct ProcessingControlEndpoint {
     commands: Consumer<ControlRequest>,
     replies: Producer<ControlResponse>,
+    /// The control thread, which parks while it waits for a reply.
+    waiter: Arc<OnceLock<Thread>>,
 }
 
 impl ProcessingControlEndpoint {
@@ -47,7 +49,8 @@ impl ProcessingControlEndpoint {
         self.commands.pop().ok()
     }
 
-    /// Publishes one response without blocking the processing thread.
+    /// Publishes one response without blocking the processing thread, and wakes the control
+    /// thread, which waits for it. The wake is one kernel call; it does not wait.
     ///
     /// # Errors
     ///
@@ -56,7 +59,11 @@ impl ProcessingControlEndpoint {
     pub fn try_reply(&mut self, response: ControlResponse) -> Result<(), ControlResponse> {
         self.replies.push(response).map_err(|error| match error {
             rtrb::PushError::Full(response) => response,
-        })
+        })?;
+        if let Some(waiter) = self.waiter.get() {
+            waiter.unpark();
+        }
+        Ok(())
     }
 }
 
@@ -65,6 +72,8 @@ pub struct PipeControlEndpoint {
     commands: Producer<ControlRequest>,
     replies: Consumer<ControlResponse>,
     request_wake: Option<sp_shared_memory_os::SharedMemoryRegion>,
+    /// Where the control thread names itself, so a reply can wake it.
+    waiter: Arc<OnceLock<Thread>>,
 }
 
 impl PipeControlEndpoint {
@@ -83,15 +92,18 @@ impl PipeControlEndpoint {
 pub fn control_mailbox() -> (PipeControlEndpoint, ProcessingControlEndpoint) {
     let (command_producer, command_consumer) = RingBuffer::new(MAX_PENDING_CONTROL_REQUESTS);
     let (reply_producer, reply_consumer) = RingBuffer::new(MAX_PENDING_CONTROL_REQUESTS);
+    let waiter = Arc::new(OnceLock::new());
     (
         PipeControlEndpoint {
             commands: command_producer,
             replies: reply_consumer,
             request_wake: None,
+            waiter: Arc::clone(&waiter),
         },
         ProcessingControlEndpoint {
             commands: command_consumer,
             replies: reply_producer,
+            waiter,
         },
     )
 }
@@ -185,6 +197,8 @@ fn control_loop(
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
     let mut gate = ControlRequestGate::new(target);
+    // Only this thread takes replies: a reply unparks it.
+    let _ = mailbox.waiter.set(thread::current());
     while !shutdown.load(Ordering::Acquire) {
         let frame = match frames.wait(IDLE_INTERVAL) {
             FrameWait::Frame(frame) => frame,
@@ -273,7 +287,9 @@ fn forward_request(
                 "worker did not complete the control request before its deadline",
             ));
         }
-        thread::sleep(POLL_INTERVAL);
+        // The reply unparks this thread. An unpark that came before this call makes it return
+        // at once, so no reply is slept through; the timeout only bounds the checks above.
+        thread::park_timeout(IDLE_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
@@ -316,6 +332,28 @@ mod tests {
             RackIdentity::new(0, 1).expect("rack"),
             BankIdentity::new(0, 1).expect("bank"),
         )
+    }
+
+    /// Defect: the control thread looked for a reply once a millisecond, so every control
+    /// request took a millisecond or more. A reply leaves a wake for the thread that waits.
+    #[test]
+    fn a_reply_wakes_the_waiting_control_thread() {
+        let (pipe, mut processing) = control_mailbox();
+        // The control loop names itself like this before its first request.
+        let _ = pipe.waiter.set(thread::current());
+        let reply = ControlResponse::shutting_down(
+            ControlRequestId::new(1).expect("request ID"),
+            target(),
+            None,
+        )
+        .expect("valid response");
+        assert!(processing.try_reply(reply).is_ok());
+        let started = Instant::now();
+        thread::park_timeout(Duration::from_secs(5));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the park ends with the reply's wake, not with its timeout"
+        );
     }
 
     #[test]

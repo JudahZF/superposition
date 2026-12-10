@@ -67,9 +67,10 @@ use crate::{
 #[cfg(feature = "sdk")]
 use sp_vst3::{
     adapter::{
-        BoundedMidiEvents, BoundedOutputChanges, BoundedParameterChanges, MainBusLayout,
-        MidiMessage, PlanarAudioInput, PlanarAudioOutput, PluginProcessBlock, ProcessingFormat,
-        RackPluginAdapter, TimedMidiMessage, TimedParameterChange, Vst3StateStreams,
+        BoundedMidiEvents, BoundedOutputChanges, BoundedParameterChanges, MAX_RACK_MIDI_EVENTS,
+        MAX_RACK_PARAMETER_CHANGES, MainBusLayout, MidiMessage, PlanarAudioInput,
+        PlanarAudioOutput, PluginProcessBlock, ProcessingFormat, RackPluginAdapter,
+        TimedMidiMessage, TimedParameterChange, Vst3StateStreams,
     },
     sdk::HostSdkRackAdapter,
 };
@@ -174,7 +175,7 @@ fn main() {
     };
     let Some(startup) = startup else {
         println!(
-            "usage: sp-plugin-worker --worker --bank <shared-memory-bank> --worker-id <id> --rack-index <0..7> --rack-generation <generation> --bank-index <0..1> --bank-generation <generation> --sample-rate <48000|96000> --bundle <path> --class-id <id>\n(control requests on stdin, responses on stdout)"
+            "usage: sp-plugin-worker --worker --bank <shared-memory-bank> --worker-id <id> --rack-index <0..63> --rack-generation <generation> --bank-index <0..1> --bank-generation <generation> --sample-rate <48000|96000> --bundle <path> --class-id <id>\n(control requests on stdin, responses on stdout)"
         );
         return;
     };
@@ -287,12 +288,13 @@ fn parse_production_worker_arguments(
                 if rack_index.is_some() {
                     return Err(duplicate(option));
                 }
+                // Every rack index of the control protocol: a host can run that many racks.
                 rack_index = Some(
                     value
                         .parse::<u8>()
                         .ok()
-                        .filter(|index| *index < 8)
-                        .ok_or("rack index must be an unsigned integer in 0..7")?,
+                        .filter(|index| *index < sp_protocol::control::CONTROL_RACK_COUNT)
+                        .ok_or("rack index must be an unsigned integer in 0..63")?,
                 );
             }
             "--rack-generation" => {
@@ -1386,7 +1388,8 @@ impl EditorHost {
 
     /// Services each open editor's VST3 run loop and its window's events, then waits up to
     /// [`EDITOR_RUN_LOOP_INTERVAL`]. JUCE, VSTGUI, and DPF editors run their own event loops
-    /// only from run-loop callbacks.
+    /// only from run-loop callbacks. The wait is a park: the processing thread unparks the
+    /// loading thread for a request, so a request does not wait for the interval.
     #[cfg(target_os = "linux")]
     fn pump_events(&self) {
         for (slot, open) in &self.windows {
@@ -1395,16 +1398,16 @@ impl EditorHost {
             }
             open.window.pump_events();
         }
-        thread::sleep(EDITOR_RUN_LOOP_INTERVAL);
+        thread::park_timeout(EDITOR_RUN_LOOP_INTERVAL);
     }
 
     /// Dispatches the loading thread's window messages, which drive editors, then waits up to
-    /// [`EDITOR_RUN_LOOP_INTERVAL`].
+    /// [`EDITOR_RUN_LOOP_INTERVAL`]. The wait is a park, as on Linux.
     #[cfg(windows)]
     fn pump_events(&self) {
         let _ = self;
         sp_vst3::win32_editor_window::pump_messages();
-        thread::sleep(EDITOR_RUN_LOOP_INTERVAL);
+        thread::park_timeout(EDITOR_RUN_LOOP_INTERVAL);
     }
 
     fn log_service_stats(&self, reason: &str) {
@@ -1581,6 +1584,9 @@ fn run_production_worker(configuration: ProductionWorkerConfiguration) -> Result
                 if editor_response_tx.send(reply).is_err() {
                     break;
                 }
+                // The processing thread forwards the reply. Wake it, so the reply does not wait
+                // for the next audio block or for the end of an idle wait.
+                let _ = feedback_region.notify_request();
             }
             let mut removed = false;
             while let Ok(mut facade) = retired_rx.try_recv() {
@@ -1766,6 +1772,9 @@ fn run_production_processing_thread(
         .map_err(|error| format!("could not initialize worker scheduling: {error}"))?;
     let mut last_audio = None;
     while !shutdown_requested.load(Ordering::Acquire) {
+        // Snapshot before the reply check and the scan: an editor reply or a publication after
+        // this point invalidates the wait.
+        let wake_sequence = region.request_wake_sequence();
         if let Ok(reply) = editor_response.try_recv() {
             let response = match reply {
                 LoadingReply::Response(response) => response,
@@ -1790,8 +1799,6 @@ fn run_production_processing_thread(
             .header
             .worker_loop_tick
             .store(clock.now_ticks(), Ordering::Release);
-        // Snapshot before scanning: a publication during the scan invalidates the wait.
-        let wake_sequence = region.request_wake_sequence();
         region
             .bank()
             .header
@@ -1851,6 +1858,7 @@ fn run_production_processing_thread(
                 &editor_request,
                 &mut audio_policy,
                 clock,
+                last_audio.is_some(),
             )?;
             if let Some(runtime) = runtime.as_mut() {
                 publish_worker_telemetry(region.bank(), runtime);
@@ -1902,6 +1910,10 @@ fn run_production_processing_thread(
 }
 
 #[cfg(feature = "sdk")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one command borrows the processing thread's channel endpoints and scheduling state"
+)]
 fn drain_production_commands(
     endpoint: &mut ProcessingControlEndpoint,
     runtime: &mut Option<Box<ProductionRuntime>>,
@@ -1910,6 +1922,7 @@ fn drain_production_commands(
     editor_request: &LoadingQueue,
     audio_policy: &mut sp_shared_memory_os::AudioThreadPolicy,
     clock: MonotonicClock,
+    audio_running: bool,
 ) -> Result<(), String> {
     let Some(request) = endpoint.try_receive() else {
         return Ok(());
@@ -1963,8 +1976,11 @@ fn drain_production_commands(
     }
     // A request that needs the main thread takes the runtime from this thread until the main
     // thread answers. A main thread that an editor holds (a hung or busy plug-in view) would stop
-    // the rack's blocks for that long: refuse instead, and let the host ask again.
-    if is_main_thread_operation(request.operation())
+    // the rack's blocks for that long: refuse instead, and let the host ask again. With no
+    // block lately there is none to stop, so the request waits for the main thread: a worker
+    // that starts on a loaded machine is configured, not refused.
+    if audio_running
+        && is_main_thread_operation(request.operation())
         && request.operation() != ControlOperation::Shutdown
         && clock.now_ticks().saturating_sub(
             runtime
@@ -2193,6 +2209,12 @@ struct Vst3Facade {
     layout: MainBusLayout,
     latency_samples: u32,
     output_changes: BoundedOutputChanges<512>,
+    /// Each block's events, refilled per call. Boxed and reused: a fresh pair is 8 KiB of
+    /// initialization per plug-in call.
+    events: Box<(
+        BoundedMidiEvents<MAX_RACK_MIDI_EVENTS>,
+        BoundedParameterChanges<MAX_RACK_PARAMETER_CHANGES>,
+    )>,
 }
 
 #[cfg(feature = "sdk")]
@@ -2269,6 +2291,7 @@ impl Vst3Facade {
             layout,
             latency_samples,
             output_changes: BoundedOutputChanges::default(),
+            events: Box::default(),
         })
     }
 }
@@ -2299,7 +2322,8 @@ impl PluginFacade for Vst3Facade {
             &mut left[0][..request.frame_count],
             &mut right[0][..request.frame_count],
         ];
-        let mut midi = BoundedMidiEvents::default();
+        let (midi, parameters) = &mut *self.events;
+        midi.clear();
         for event in request.midi_events {
             if let Some(message) = translate_midi_event(*event) {
                 let _ = midi.push_preserving_note_off(TimedMidiMessage {
@@ -2308,7 +2332,7 @@ impl PluginFacade for Vst3Facade {
                 });
             }
         }
-        let mut parameters = BoundedParameterChanges::default();
+        parameters.clear();
         for event in request.automation_events.iter().filter(|event| {
             event.event_type == sp_protocol::BLOCK_EVENT_PARAMETER
                 && (event.flags == 0
@@ -2337,8 +2361,8 @@ impl PluginFacade for Vst3Facade {
                 sidechain: request.sidechain.map(|[left, right]| {
                     [&left[..request.frame_count], &right[..request.frame_count]]
                 }),
-                midi: &midi,
-                parameter_changes: &parameters,
+                midi,
+                parameter_changes: parameters,
                 output_changes: &mut self.output_changes,
             })
             .map_err(|error| PluginRuntimeError::Plugin(error.to_string()))?;
@@ -3172,6 +3196,15 @@ mod tests {
         let mut unsupported_rate = arguments;
         unsupported_rate[14] = "44100";
         assert!(parse_worker_startup(unsupported_rate).is_err());
+
+        // Found in Lambda: the worker took only rack indexes 0 to 7, so the ninth rack of a
+        // host never started. It takes every index of the control protocol.
+        let mut last_rack = arguments;
+        last_rack[6] = "63";
+        assert!(parse_worker_startup(last_rack).is_ok());
+        let mut no_such_rack = arguments;
+        no_such_rack[6] = "64";
+        assert!(parse_worker_startup(no_such_rack).is_err());
 
         assert!(
             parse_worker_startup([

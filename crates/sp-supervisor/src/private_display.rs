@@ -50,13 +50,16 @@ pub struct DisplayEnvironment {
 /// Points a child at `display`, or at no display at all.
 ///
 /// Plug-ins must never reach the user's desktop, so the inherited `DISPLAY`, `XAUTHORITY`, and
-/// `WAYLAND_DISPLAY` never pass through.
+/// `WAYLAND_DISPLAY` never pass through. The private display has no GPU, so a child on it
+/// renders in software and does not probe the host's GPU ([`sp_wine::SOFTWARE_RENDERING`]).
+/// The server keeps off the GPU another way ([`server_command`]).
 pub(crate) fn apply_display(command: &mut Command, display: Option<&DisplayEnvironment>) {
     command.env_remove("WAYLAND_DISPLAY");
     match display {
         Some(display) => command
             .env("DISPLAY", &display.display)
-            .env("XAUTHORITY", &display.authority),
+            .env("XAUTHORITY", &display.authority)
+            .envs(sp_wine::SOFTWARE_RENDERING),
         None => command.env_remove("DISPLAY").env_remove("XAUTHORITY"),
     };
 }
@@ -155,8 +158,18 @@ impl Drop for PrivateDisplay {
     }
 }
 
-/// Starts `Xvfb` with `-displayfd 1` and waits for the display number it writes to stdout.
-fn spawn_server(xvfb: &Path, authority: &Path, number: Option<u32>) -> io::Result<(Child, u32)> {
+/// The `Xvfb` command line, with `-displayfd 1` so it reports its display on stdout.
+///
+/// GLX in `Xvfb` loads Mesa's `swrast_dri.so`. Since Mesa 25 that is a shim that lists its
+/// GLX configurations from an EGL display on the first DRM device, and falls back to a fixed
+/// software list when EGL fails. Opening that device can block: a GPU stuck in runtime resume
+/// holds each open for 0.5 s or more, and EGL tries three times (hardware, Zink, software),
+/// so the server reported its display only after 1.6 to 3.4 s. An EGL vendor list with no
+/// vendor in it (glvnd reads `/dev/null` as one) makes the shim's EGL fail at once, with no
+/// device open, and the server starts in about 20 ms. The server then lists the same
+/// fixed configurations it gets when the device cannot open, and does not depend on the host's
+/// GPU. Its clients render in software anyway ([`apply_display`]).
+fn server_command(xvfb: &Path, authority: &Path, number: Option<u32>) -> Command {
     let mut command = Command::new(xvfb);
     if let Some(number) = number {
         command.arg(format!(":{number}"));
@@ -166,14 +179,22 @@ fn spawn_server(xvfb: &Path, authority: &Path, number: Option<u32>) -> io::Resul
         .args(["-screen", "0", SCREEN])
         .arg("-auth")
         .arg(authority)
+        .env("__EGL_VENDOR_LIBRARY_FILENAMES", "/dev/null")
         .stdin(Stdio::null())
         .stdout(Stdio::piped());
-    let mut server = command.spawn().map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("could not start {}: {error}", xvfb.display()),
-        )
-    })?;
+    command
+}
+
+/// Starts `Xvfb` and waits for the display number it writes to stdout.
+fn spawn_server(xvfb: &Path, authority: &Path, number: Option<u32>) -> io::Result<(Child, u32)> {
+    let mut server = server_command(xvfb, authority, number)
+        .spawn()
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("could not start {}: {error}", xvfb.display()),
+            )
+        })?;
     let stdout = server
         .stdout
         .take()
@@ -286,10 +307,13 @@ fn authority_entry(cookie: &[u8; 16]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use std::{os::unix::net::UnixStream, path::Path, process::Command, thread, time::Duration};
+    use std::{
+        ffi::OsStr, os::unix::net::UnixStream, path::Path, process::Command, thread, time::Duration,
+    };
 
     use super::{
         DisplayEnvironment, PrivateDisplay, apply_display, authority_entry, parse_display_number,
+        server_command,
     };
 
     #[test]
@@ -311,7 +335,8 @@ mod tests {
         assert_eq!(parse_display_number(":1\n"), None);
     }
 
-    /// A child never inherits the user's desktop display, with or without a private one.
+    /// A child never inherits the user's desktop display, with or without a private one, and a
+    /// child on the private display does not probe the host's GPU.
     #[test]
     fn children_reach_only_the_private_display() {
         let environment = |display| {
@@ -337,6 +362,11 @@ mod tests {
             environment(Some(&private)),
             [
                 ("DISPLAY".to_owned(), Some(":7".to_owned())),
+                ("LIBGL_ALWAYS_SOFTWARE".to_owned(), Some("1".to_owned())),
+                (
+                    "VK_LOADER_DRIVERS_SELECT".to_owned(),
+                    Some("lvp_icd*".to_owned())
+                ),
                 ("WAYLAND_DISPLAY".to_owned(), None),
                 (
                     "XAUTHORITY".to_owned(),
@@ -350,6 +380,36 @@ mod tests {
                 ("DISPLAY".to_owned(), None),
                 ("WAYLAND_DISPLAY".to_owned(), None),
                 ("XAUTHORITY".to_owned(), None),
+            ]
+        );
+    }
+
+    /// The server's GLX must not open the host's GPU: a slow device delays its start by
+    /// seconds. Its environment changes only that.
+    #[test]
+    fn the_server_keeps_off_the_gpu() {
+        let command = server_command(Path::new("Xvfb"), Path::new("/run/sp/Xauthority"), Some(3));
+        assert_eq!(
+            command.get_envs().collect::<Vec<_>>(),
+            [(
+                OsStr::new("__EGL_VENDOR_LIBRARY_FILENAMES"),
+                Some(OsStr::new("/dev/null"))
+            )]
+        );
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                ":3",
+                "-displayfd",
+                "1",
+                "-nolisten",
+                "tcp",
+                "-noreset",
+                "-screen",
+                "0",
+                "3840x2160x24",
+                "-auth",
+                "/run/sp/Xauthority"
             ]
         );
     }

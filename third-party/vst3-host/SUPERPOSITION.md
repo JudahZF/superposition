@@ -57,6 +57,10 @@ Local changes:
 - `MainThreadEditorHandle::service_run_loop` services the Linux `IRunLoop`
   timers and file descriptors an open editor registered, on the loading thread,
   while the worker's audio thread keeps the processor.
+- `Plugin::process_planar` processes borrowed planes without `AudioBuffers`,
+  output metering or the audio callback. Each block clears only the frames it
+  processes. An empty event list is read without its lock: an atomic length,
+  stored under the lock, mirrors the list.
 
 The installed Pro-Q 4 controller does not expose `IDataExchangeReceiver` in the
 offline check. A live editor check observed 412 off-thread connection messages

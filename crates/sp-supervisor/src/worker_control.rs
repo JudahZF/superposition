@@ -872,8 +872,17 @@ impl WorkerControlSession {
 /// thread. The worker cannot reach rtkit from inside Wine, so without `RLIMIT_RTPRIO` it would
 /// run at ordinary priority. Wine passes the thread's name to Linux, which shows its first 15
 /// bytes, so the thread is found by that name.
+///
+/// With an `RLIMIT_RTPRIO` that permits the priority, the worker sets `SCHED_FIFO` itself
+/// (it inherits the limit), and rtkit is not asked: rtkit would replace that with `SCHED_RR`
+/// at its own, lower priority and set reset-on-fork, which the worker cannot clear when it
+/// leaves real-time scheduling.
 #[cfg(target_os = "linux")]
 fn promote_wine_processing_thread(process_id: u64) {
+    let priority = u64::try_from(sp_shared_memory_os::realtime_priority()).unwrap_or(u64::MAX);
+    if sp_shared_memory_os::realtime_priority_limit() >= priority {
+        return;
+    }
     let spawned = std::thread::Builder::new()
         .name("sp-wine-rt".into())
         .spawn(move || {

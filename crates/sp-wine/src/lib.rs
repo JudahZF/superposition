@@ -31,6 +31,19 @@ pub const VST3_DIR_IN_PREFIX: &str = "drive_c/Program Files/Common Files/VST3";
 /// Extra Windows VST3 folders, as absolute Unix paths separated like `PATH`.
 pub const EXTRA_VST3_PATH_VARIABLE: &str = "SUPERPOSITION_WINDOWS_VST3_PATH";
 
+/// Environment that keeps a process on software rendering and away from the host's GPU.
+///
+/// Plug-in windows open on the engine's private X server, which has no GPU: Mesa renders them in
+/// software there in any case. Without these variables Mesa and the Vulkan loader probe the
+/// host's GPU first, and a GPU in runtime suspend takes seconds to open, or the open times out.
+/// The first Windows process of a `wineserver` starts Wine's desktop process, which makes that
+/// probe, so the first worker would start that much later. `lvp_icd*` keeps Mesa's software
+/// Vulkan driver, where it is installed.
+pub const SOFTWARE_RENDERING: [(&str, &str); 2] = [
+    ("LIBGL_ALWAYS_SOFTWARE", "1"),
+    ("VK_LOADER_DRIVERS_SELECT", "lvp_icd*"),
+];
+
 /// How to start a Windows program with the pinned Wine, the shared prefix, and the bridge.
 ///
 /// Cheap to clone and compare; it starts nothing itself and leaves `DISPLAY` to the caller.
@@ -53,8 +66,9 @@ impl WineLauncher {
     }
 
     /// A command that runs `program` (a Unix path to a Windows `.exe`; Wine maps it through `Z:`)
-    /// under Wine. It sets the prefix, bridge path, and quiet logging, and drops
-    /// `WAYLAND_DISPLAY` so Wine's Wayland driver cannot bypass the private X server.
+    /// under Wine. It sets the prefix, bridge path, quiet logging, and software rendering
+    /// ([`SOFTWARE_RENDERING`]), and drops `WAYLAND_DISPLAY` so Wine's Wayland driver cannot
+    /// bypass the private X server.
     #[must_use]
     pub fn command(&self, program: impl AsRef<OsStr>) -> Command {
         let mut command = Command::new(&self.wine);
@@ -104,6 +118,7 @@ impl WineLauncher {
             .env("WINEPREFIX", &self.prefix)
             .env("WINEDLLPATH", &self.bridge_dir)
             .env("WINEDEBUG", "-all")
+            .envs(SOFTWARE_RENDERING)
             .env_remove("WAYLAND_DISPLAY");
     }
 }
@@ -349,7 +364,23 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 mod tests {
     use std::path::Path;
 
-    use super::WineEnvironment;
+    use super::{SOFTWARE_RENDERING, WineEnvironment, WineLauncher};
+
+    /// Found on a machine whose GPU was in runtime suspend: Wine's desktop process waited 5 s
+    /// for the GPU to open, so the first Windows worker started 5 s late. Every Wine process
+    /// renders in software and loads no hardware Vulkan driver.
+    #[test]
+    fn wine_processes_do_not_probe_the_host_gpu() {
+        let launcher = WineLauncher::new("wine".into(), "/prefix".into(), "/bridge".into());
+        let command = launcher.command("worker.exe");
+        for (name, value) in SOFTWARE_RENDERING {
+            let set = command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value);
+            assert_eq!(set, Some(value.as_ref()), "{name}");
+        }
+    }
 
     #[test]
     fn unix_paths_map_through_the_z_drive() {

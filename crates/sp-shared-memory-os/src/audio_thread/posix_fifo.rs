@@ -106,7 +106,8 @@ impl AudioThreadPolicy {
     /// stays real-time.
     ///
     /// # Errors
-    /// Returns an operating-system error if the scheduler rejects the restoration.
+    /// Returns an operating-system error if the scheduler rejects the restoration for another
+    /// reason than a missing permission.
     pub fn leave(&mut self) -> io::Result<()> {
         if self.active.take().is_some()
             && self.mode == SchedulingMode::RealTime
@@ -114,6 +115,10 @@ impl AudioThreadPolicy {
         {
             match set_other() {
                 0 => {}
+                // Another process made this thread real-time through rtkit after it entered
+                // (the host does that for a Wine worker). rtkit's reset-on-fork cannot be
+                // cleared from here, so the thread keeps rtkit's scheduling until it exits.
+                EPERM => self.rtkit = Rtkit::Granted,
                 code => return Err(io::Error::from_raw_os_error(code)),
             }
         }

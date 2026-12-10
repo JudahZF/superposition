@@ -616,14 +616,14 @@ impl SdkPlugin {
 
     /// Processes planar `f32` audio in place of the shared-memory block.
     ///
-    /// Input channels are copied into the host buffers; completed outputs are written back.
-    /// Extra output channels beyond `output` are discarded; missing channels are zeroed.
-    /// Variable frame counts below the configured maximum reuse the preallocated buffers
-    /// without allocating.
+    /// The plug-in reads the first `frames` samples of each input plane, up to its input
+    /// channel count; a missing or short plane reads as silence. On success, each output plane
+    /// up to its output channel count receives `frames` samples, and the other planes are
+    /// zeroed. Variable frame counts up to the configured maximum do not allocate.
     ///
     /// # Errors
     ///
-    /// Returns [`SdkError`] when the plug-in rejects the block.
+    /// Returns [`SdkError`] when the plug-in rejects the block. The outputs are then unchanged.
     pub fn process_planar(
         &mut self,
         input: &[&[f32]],
@@ -636,36 +636,17 @@ impl SdkPlugin {
                 self.block_size
             )));
         }
-        self.buffers.clear();
-        for (channel, samples) in input.iter().enumerate() {
-            if let Some(destination) = self.buffers.inputs.get_mut(channel) {
-                let copy_len = frames.min(samples.len()).min(destination.len());
-                destination[..copy_len].copy_from_slice(&samples[..copy_len]);
-            }
-        }
-
-        // vst3-host derives numSamples from channel vector lengths; temporarily shrink
-        // without reallocating so variable CoreAudio/callback sizes stay allocation-free.
-        truncate_channels(&mut self.buffers.inputs, frames);
-        truncate_channels(&mut self.buffers.outputs, frames);
-        let process_result = self.plugin.process_audio(&mut self.buffers);
-        restore_channels(&mut self.buffers.inputs, self.block_size);
-        restore_channels(&mut self.buffers.outputs, self.block_size);
-        process_result?;
+        // `buffers` holds the channel counts the plug-in was loaded with; vst3-host copies
+        // straight between these planes and its own process buffers.
+        let inputs = input.len().min(self.buffers.inputs.len());
+        let outputs = output.len().min(self.buffers.outputs.len());
+        let (planes, extra) = output.split_at_mut(outputs);
+        self.plugin
+            .process_planar(&input[..inputs], planes, frames)?;
         self.pending_control_parameter = None;
-
-        for (channel, destination) in output.iter_mut().enumerate() {
-            if let Some(source) = self.buffers.outputs.get(channel) {
-                let copy_len = frames.min(destination.len()).min(source.len());
-                destination[..copy_len].copy_from_slice(&source[..copy_len]);
-                let zero_end = frames.min(destination.len());
-                if copy_len < zero_end {
-                    destination[copy_len..zero_end].fill(0.0);
-                }
-            } else {
-                let fill = frames.min(destination.len());
-                destination[..fill].fill(0.0);
-            }
+        for destination in extra {
+            let fill = frames.min(destination.len());
+            destination[..fill].fill(0.0);
         }
         Ok(())
     }
