@@ -725,14 +725,21 @@ struct HostProcessData {
     // them every block — keeping the steady-state audio path allocation-free.
 }
 
-enum CallerAudioBuffers<'a> {
+enum CallerAudioBuffers<'a, 'b> {
     Flat(&'a mut AudioBuffers),
     Buses(&'a mut BusAudioBuffers),
+    /// Borrowed planes in the flat channel order, for a block of `frames` samples.
+    Planar {
+        inputs: &'a [&'a [f32]],
+        outputs: &'a mut [&'b mut [f32]],
+        frames: usize,
+    },
 }
 
-impl CallerAudioBuffers<'_> {
+impl CallerAudioBuffers<'_, '_> {
     fn frame_count(&self, fallback: usize) -> usize {
         match self {
+            Self::Planar { frames, .. } => *frames,
             Self::Flat(buffers) => buffers
                 .outputs
                 .iter()
@@ -888,11 +895,16 @@ impl HostSampleBuffers {
         }
     }
 
-    fn copy_inputs_from(&mut self, inputs: &[Vec<f32>], frame_offset: usize, frames: usize) {
+    fn copy_inputs_from<S: AsRef<[f32]>>(
+        &mut self,
+        inputs: &[S],
+        frame_offset: usize,
+        frames: usize,
+    ) {
         match self {
             Self::F32(samples) => {
                 for (index, destination) in samples.inputs.iter_mut().enumerate() {
-                    let source = inputs.get(index);
+                    let source = inputs.get(index).map(AsRef::as_ref);
                     let start = source
                         .map(|source| frame_offset.min(source.len()))
                         .unwrap_or(0);
@@ -912,7 +924,7 @@ impl HostSampleBuffers {
             }
             Self::F64(samples) => {
                 for (index, destination) in samples.inputs.iter_mut().enumerate() {
-                    let source = inputs.get(index);
+                    let source = inputs.get(index).map(AsRef::as_ref);
                     let start = source
                         .map(|source| frame_offset.min(source.len()))
                         .unwrap_or(0);
@@ -968,16 +980,19 @@ impl HostSampleBuffers {
         }
     }
 
-    fn clear_outputs(&mut self) {
+    /// Silences the first `frames` samples of each output, the part the plug-in may write.
+    fn clear_outputs(&mut self, frames: usize) {
         match self {
             Self::F32(samples) => {
                 for channel in &mut samples.outputs {
-                    channel.fill(0.0);
+                    let end = frames.min(channel.len());
+                    channel[..end].fill(0.0);
                 }
             }
             Self::F64(samples) => {
                 for channel in &mut samples.outputs {
-                    channel.fill(0.0);
+                    let end = frames.min(channel.len());
+                    channel[..end].fill(0.0);
                 }
             }
         }
@@ -1015,9 +1030,9 @@ impl HostSampleBuffers {
         }
     }
 
-    fn copy_outputs_to(
+    fn copy_outputs_to<D: AsMut<[f32]>>(
         &self,
-        outputs: &mut [Vec<f32>],
+        outputs: &mut [D],
         frame_offset: usize,
         frames: usize,
         buses: &[AudioBusBuffers],
@@ -1225,9 +1240,9 @@ fn prepare_output_silence_flags(buses: &mut [AudioBusBuffers], active: &[bool]) 
     }
 }
 
-fn copy_bus_outputs_to<T: Copy>(
+fn copy_bus_outputs_to<T: Copy, D: AsMut<[f32]>>(
     samples: &[Vec<T>],
-    outputs: &mut [Vec<f32>],
+    outputs: &mut [D],
     frame_offset: usize,
     frames: usize,
     buses: &[AudioBusBuffers],
@@ -1242,7 +1257,7 @@ fn copy_bus_outputs_to<T: Copy>(
         }
         for channel in 0..bus.numChannels.max(0) as usize {
             let source = samples.get(sample_index + channel);
-            let Some(destination) = outputs.get_mut(destination_index) else {
+            let Some(destination) = outputs.get_mut(destination_index).map(AsMut::as_mut) else {
                 return;
             };
             let start = frame_offset.min(destination.len());
@@ -1270,6 +1285,7 @@ fn copy_bus_outputs_to<T: Copy>(
         sample_index += bus.numChannels.max(0) as usize;
     }
     for destination in outputs.iter_mut().skip(destination_index) {
+        let destination = destination.as_mut();
         let start = frame_offset.min(destination.len());
         let count = frames.min(destination.len().saturating_sub(start));
         destination[start..start + count].fill(0.0);
@@ -2521,7 +2537,7 @@ impl PluginImpl {
     /// past the end of the caller's block.
     fn process_chunk(
         &mut self,
-        buffers: &mut CallerAudioBuffers<'_>,
+        buffers: &mut CallerAudioBuffers<'_, '_>,
         frame_offset: usize,
         frames: usize,
         is_last: bool,
@@ -2586,8 +2602,11 @@ impl PluginImpl {
                             &self.bus_activation.audio_inputs,
                         )
                     }
+                    CallerAudioBuffers::Planar { inputs, .. } => data
+                        .sample_buffers
+                        .copy_inputs_from(inputs, frame_offset, frames),
                 }
-                data.sample_buffers.clear_outputs();
+                data.sample_buffers.clear_outputs(frames);
                 data.sample_buffers.update_input_silence_flags(
                     &mut data.input_bus_buffers,
                     &self.bus_activation.audio_inputs,
@@ -2683,6 +2702,15 @@ impl PluginImpl {
                             &data.output_bus_buffers,
                             &self.bus_activation.audio_outputs,
                         ),
+                        CallerAudioBuffers::Planar { outputs, .. } => {
+                            data.sample_buffers.copy_outputs_to(
+                                outputs,
+                                frame_offset,
+                                frames,
+                                &data.output_bus_buffers,
+                                &self.bus_activation.audio_outputs,
+                            )
+                        }
                         CallerAudioBuffers::Buses(buffers) => {
                             data.sample_buffers.copy_outputs_to_buses(
                                 &mut buffers.outputs,
@@ -2706,7 +2734,11 @@ impl PluginImpl {
     /// `total` is the caller's block length, already known non-zero by the caller; the empty
     /// block is handled separately (some plugins use a zero-sample call to flush pending
     /// parameter changes).
-    fn process_chunks(&mut self, buffers: &mut CallerAudioBuffers<'_>, total: usize) -> Result<()> {
+    fn process_chunks(
+        &mut self,
+        buffers: &mut CallerAudioBuffers<'_, '_>,
+        total: usize,
+    ) -> Result<()> {
         // `.max(1)`: a zero block size would make every chunk empty and never advance `offset`,
         // spinning forever on the audio thread. `Vst3HostBuilder::build` rejects 0, but
         // `block_size` is plain state and this loop must terminate regardless.
@@ -2841,7 +2873,7 @@ impl PluginImpl {
         )
     }
 
-    fn process_buffer_view(&mut self, buffers: &mut CallerAudioBuffers<'_>) -> Result<()> {
+    fn process_buffer_view(&mut self, buffers: &mut CallerAudioBuffers<'_, '_>) -> Result<()> {
         if !self.is_active || !self.is_processing {
             return Err(Error::NotProcessing);
         }
@@ -3487,6 +3519,19 @@ impl PluginInternal for PluginImpl {
 
     fn process(&mut self, buffers: &mut AudioBuffers) -> Result<()> {
         self.process_buffer_view(&mut CallerAudioBuffers::Flat(buffers))
+    }
+
+    fn process_planar(
+        &mut self,
+        inputs: &[&[f32]],
+        outputs: &mut [&mut [f32]],
+        frames: usize,
+    ) -> Result<()> {
+        self.process_buffer_view(&mut CallerAudioBuffers::Planar {
+            inputs,
+            outputs,
+            frames,
+        })
     }
 
     fn audio_bus_layout(&self) -> Result<AudioBusLayout> {

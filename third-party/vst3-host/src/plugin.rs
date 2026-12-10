@@ -1006,6 +1006,18 @@ pub(crate) trait PluginInternal: Send {
     fn get_all_parameters(&self) -> Result<Vec<Parameter>>;
     fn format_parameter(&self, id: u32, normalized: f64) -> Result<String>;
     fn process(&mut self, buffers: &mut AudioBuffers) -> Result<()>;
+    /// Process `frames` samples from borrowed planes in the flat channel order of
+    /// [`Self::process`].
+    fn process_planar(
+        &mut self,
+        _inputs: &[&[f32]],
+        _outputs: &mut [&mut [f32]],
+        _frames: usize,
+    ) -> Result<()> {
+        Err(Error::Other(
+            "planar audio processing is not supported for this plugin".to_string(),
+        ))
+    }
     /// Query the current per-bus channel counts and activation state.
     fn audio_bus_layout(&self) -> Result<AudioBusLayout> {
         Err(Error::Other(
@@ -2152,6 +2164,29 @@ impl Plugin {
         }
 
         Ok(())
+    }
+
+    /// Process `frames` samples from borrowed planar audio, without [`AudioBuffers`].
+    ///
+    /// Planes follow the flat channel order of [`Self::process_audio`]: the channels of the
+    /// active buses, bus by bus. A missing or short input plane reads as silence; an output
+    /// plane the plug-in has no channel for is silenced. Unlike
+    /// [`Self::process_audio`], this neither updates [`Self::get_output_levels`] nor runs the
+    /// [`Self::on_audio_process`] callback, so a host that meters elsewhere pays for neither.
+    /// In-process plugins only.
+    pub fn process_planar(
+        &mut self,
+        inputs: &[&[f32]],
+        outputs: &mut [&mut [f32]],
+        frames: usize,
+    ) -> Result<()> {
+        if !self.is_processing {
+            return Err(Error::NotProcessing);
+        }
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .process_planar(inputs, outputs, frames)
     }
 
     /// Return every audio bus's current channel count and activation state.

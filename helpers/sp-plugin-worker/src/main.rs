@@ -67,9 +67,10 @@ use crate::{
 #[cfg(feature = "sdk")]
 use sp_vst3::{
     adapter::{
-        BoundedMidiEvents, BoundedOutputChanges, BoundedParameterChanges, MainBusLayout,
-        MidiMessage, PlanarAudioInput, PlanarAudioOutput, PluginProcessBlock, ProcessingFormat,
-        RackPluginAdapter, TimedMidiMessage, TimedParameterChange, Vst3StateStreams,
+        BoundedMidiEvents, BoundedOutputChanges, BoundedParameterChanges, MAX_RACK_MIDI_EVENTS,
+        MAX_RACK_PARAMETER_CHANGES, MainBusLayout, MidiMessage, PlanarAudioInput,
+        PlanarAudioOutput, PluginProcessBlock, ProcessingFormat, RackPluginAdapter,
+        TimedMidiMessage, TimedParameterChange, Vst3StateStreams,
     },
     sdk::HostSdkRackAdapter,
 };
@@ -2207,6 +2208,12 @@ struct Vst3Facade {
     layout: MainBusLayout,
     latency_samples: u32,
     output_changes: BoundedOutputChanges<512>,
+    /// Each block's events, refilled per call. Boxed and reused: a fresh pair is 8 KiB of
+    /// initialization per plug-in call.
+    events: Box<(
+        BoundedMidiEvents<MAX_RACK_MIDI_EVENTS>,
+        BoundedParameterChanges<MAX_RACK_PARAMETER_CHANGES>,
+    )>,
 }
 
 #[cfg(feature = "sdk")]
@@ -2283,6 +2290,7 @@ impl Vst3Facade {
             layout,
             latency_samples,
             output_changes: BoundedOutputChanges::default(),
+            events: Box::default(),
         })
     }
 }
@@ -2313,7 +2321,8 @@ impl PluginFacade for Vst3Facade {
             &mut left[0][..request.frame_count],
             &mut right[0][..request.frame_count],
         ];
-        let mut midi = BoundedMidiEvents::default();
+        let (midi, parameters) = &mut *self.events;
+        midi.clear();
         for event in request.midi_events {
             if let Some(message) = translate_midi_event(*event) {
                 let _ = midi.push_preserving_note_off(TimedMidiMessage {
@@ -2322,7 +2331,7 @@ impl PluginFacade for Vst3Facade {
                 });
             }
         }
-        let mut parameters = BoundedParameterChanges::default();
+        parameters.clear();
         for event in request.automation_events.iter().filter(|event| {
             event.event_type == sp_protocol::BLOCK_EVENT_PARAMETER
                 && (event.flags == 0
@@ -2351,8 +2360,8 @@ impl PluginFacade for Vst3Facade {
                 sidechain: request.sidechain.map(|[left, right]| {
                     [&left[..request.frame_count], &right[..request.frame_count]]
                 }),
-                midi: &midi,
-                parameter_changes: &parameters,
+                midi,
+                parameter_changes: parameters,
                 output_changes: &mut self.output_changes,
             })
             .map_err(|error| PluginRuntimeError::Plugin(error.to_string()))?;

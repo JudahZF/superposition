@@ -406,13 +406,14 @@ impl<P> PluginSlot<P> {
 ///
 /// This type has three fixed planar buffers and one preallocated bypass delay per slot. It
 /// performs no allocation, locking, filesystem access, control IPC, or `AppKit` work while
-/// processing a shared-memory block.
+/// processing a shared-memory block. The buffers are boxed so that passing one stage's output
+/// on to the next swaps pointers, not 2 KiB of samples.
 pub struct RackProcessor<P> {
     slots: [Option<PluginSlot<P>>; MAX_PLUGINS_PER_RACK],
     delays: Box<[BypassDelay; MAX_PLUGINS_PER_RACK]>,
-    ping_a: PlanarBlock,
-    ping_b: PlanarBlock,
-    passthrough: PlanarBlock,
+    ping_a: Box<PlanarBlock>,
+    ping_b: Box<PlanarBlock>,
+    passthrough: Box<PlanarBlock>,
     rack_bypassed: bool,
     current_slot: Arc<AtomicU32>,
 }
@@ -432,9 +433,9 @@ impl<P> RackProcessor<P> {
         Self {
             slots: array::from_fn(|_| None),
             delays: Box::new(array::from_fn(|_| BypassDelay::new())),
-            ping_a: PlanarBlock::new(),
-            ping_b: PlanarBlock::new(),
-            passthrough: PlanarBlock::new(),
+            ping_a: Box::default(),
+            ping_b: Box::default(),
+            passthrough: Box::default(),
             rack_bypassed: false,
             current_slot: Arc::new(AtomicU32::new(NO_CURRENT_SLOT)),
         }
@@ -1320,5 +1321,132 @@ mod tests {
         processor.process_block(&mut slot).expect("mono adaptation");
         assert!((slot.output_audio[0][0] + 0.125).abs() < f32::EPSILON);
         assert!((slot.output_audio[1][0] + 0.125).abs() < f32::EPSILON);
+    }
+
+    /// Times `process_block` in-process, without the shared-memory wait, so a change to the
+    /// block path can be measured. `FakePlugin` gives the host's own cost; each bundle in
+    /// `SP_BENCH_VST3` (separated by `:`) adds a real plug-in's. Run it in release:
+    /// `SP_BENCH_VST3=<a.vst3>:<b.vst3> cargo test --release -p sp-plugin-worker block_cost
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark: run explicitly in release"]
+    fn block_cost() {
+        let fake = || -> RackProcessor<FakePlugin> {
+            let mut rack = RackProcessor::new();
+            for slot in 0..MAX_PLUGINS_PER_RACK {
+                rack.replace_slot(
+                    slot,
+                    FakePlugin::default(),
+                    PluginSlotConfiguration::active(PluginTopology {
+                        input_channels: 2,
+                        output_channels: 2,
+                    }),
+                )
+                .expect("fake slot");
+            }
+            rack
+        };
+        time_racks("FakePlugin", fake(), single_slot(fake()));
+        #[cfg(feature = "sdk")]
+        for bundle in std::env::var("SP_BENCH_VST3")
+            .unwrap_or_default()
+            .split(':')
+        {
+            if bundle.is_empty() {
+                continue;
+            }
+            let load = |count: usize| -> RackProcessor<crate::Vst3Facade> {
+                let path = sp_vst3::Vst3BundlePath::new(bundle);
+                let class = sp_vst3::sdk::HostSdkRackFactory
+                    .enumerate_classes(&path)
+                    .expect("bundle classes")
+                    .into_iter()
+                    .next()
+                    .expect("one audio class");
+                let selection = sp_vst3::adapter::Vst3ClassSelection::new(path, class.class_id);
+                let mut rack = RackProcessor::new();
+                for slot in 0..count {
+                    let facade =
+                        crate::Vst3Facade::load(&selection, false, 48_000).expect("plug-in load");
+                    let topology = facade.topology;
+                    rack.replace_slot(
+                        slot,
+                        facade,
+                        PluginSlotConfiguration {
+                            active: false,
+                            ..PluginSlotConfiguration::active(topology)
+                        },
+                    )
+                    .expect("plug-in slot");
+                    rack.set_active(slot, true).expect("plug-in start");
+                }
+                rack
+            };
+            let name = std::path::Path::new(bundle)
+                .file_stem()
+                .map_or_else(|| bundle.to_owned(), |stem| stem.to_string_lossy().into());
+            time_racks(&name, load(MAX_PLUGINS_PER_RACK), load(1));
+        }
+    }
+
+    fn single_slot<P: PluginFacade>(mut rack: RackProcessor<P>) -> RackProcessor<P> {
+        for slot in 1..MAX_PLUGINS_PER_RACK {
+            rack.remove_slot(slot).expect("slot index");
+        }
+        rack
+    }
+
+    /// Prints the median and 99th percentile of 100,000 timed blocks per configuration.
+    fn time_racks<P: PluginFacade>(
+        name: &str,
+        mut full: RackProcessor<P>,
+        mut single: RackProcessor<P>,
+    ) {
+        const WARMUP: usize = 10_000;
+        const BLOCKS: usize = 100_000;
+        let mut nanos = vec![0_u32; BLOCKS];
+        for (slots, rack) in [(1, &mut single), (MAX_PLUGINS_PER_RACK, &mut full)] {
+            for channels in [1, 2] {
+                for frames in [32, 64, 128] {
+                    let mut slot = Box::new(BlockSlot::new());
+                    #[allow(clippy::cast_precision_loss, reason = "small frame index")]
+                    for (frame, sample) in slot.input_audio[0].iter_mut().enumerate() {
+                        *sample = (frame as f32 * 0.05).sin() * 0.5;
+                    }
+                    slot.input_audio[1] = slot.input_audio[0].map(|sample| -sample);
+                    slot.publish_request(
+                        BlockTicket {
+                            generation: 1,
+                            sequence: 1,
+                        },
+                        BlockRequest {
+                            frame_count: frames,
+                            input_channel_count: channels,
+                            output_channel_count: channels,
+                            midi_event_count: 0,
+                            event_count: 0,
+                            flags: 0,
+                            sidechain_slots: 0,
+                        },
+                    )
+                    .expect("bench request");
+                    for _ in 0..WARMUP {
+                        rack.process_block(&mut slot).expect("warm-up block");
+                    }
+                    for nanos in &mut nanos {
+                        let start = std::time::Instant::now();
+                        rack.process_block(&mut slot).expect("timed block");
+                        *nanos = u32::try_from(start.elapsed().as_nanos()).unwrap_or(u32::MAX);
+                    }
+                    nanos.sort_unstable();
+                    println!(
+                        "{name:<14} slots {slots} ch {channels} frames {frames:>3}: \
+                         median {:>6} ns  p99 {:>6} ns",
+                        nanos[BLOCKS / 2],
+                        nanos[BLOCKS * 99 / 100],
+                    );
+                }
+            }
+        }
     }
 }
