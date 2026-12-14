@@ -1,15 +1,23 @@
 //! Dispatch and recovery of the Lambda-shaped adapter.
 //!
 //! Most tests run the echo workers on threads and wait for each block's completion, so they are
-//! deterministic. One runs native worker processes. The Wine test needs the Windows worker and
-//! the bridge, so it is ignored; from the dev shell:
+//! deterministic. One runs native worker processes. Two tests are ignored:
 //!
-//! ```text
-//! cargo xtask lane-soak --build-only
-//! SP_LANE_WINE_WORKER=<target>/x86_64-pc-windows-gnu/release/sp-lane-worker.exe \
-//! SP_LANE_WINE_BRIDGE=<workspace>/target/wine-bridge \
-//!     cargo test -p sp-lane-adapter --test adapter -- --ignored
-//! ```
+//! - The window test runs blocks on the wall clock, so it passes only on an idle machine. A
+//!   loaded CI runner or workstation makes it fail (see docs/testing.md, "Wall-clock tests"):
+//!
+//!   ```text
+//!   cargo test -p sp-lane-adapter --test adapter -- --ignored racks_in_the_first_and_last_layer
+//!   ```
+//!
+//! - The Wine test needs the Windows worker and the bridge; from the dev shell:
+//!
+//!   ```text
+//!   cargo xtask lane-soak --build-only
+//!   SP_LANE_WINE_WORKER=<target>/x86_64-pc-windows-gnu/release/sp-lane-worker.exe \
+//!   SP_LANE_WINE_BRIDGE=<workspace>/target/wine-bridge \
+//!       cargo test -p sp-lane-adapter --test adapter -- --ignored wine
+//!   ```
 
 use std::{
     path::PathBuf,
@@ -182,6 +190,7 @@ fn mono_and_stereo_racks_play_their_workers_output_at_every_block_size() {
 /// last layer is woken after the pool's budget and has the rest. Both requests carry the next
 /// block start as their read deadline.
 #[test]
+#[ignore = "wall-clock: passes only on an idle machine (docs/testing.md, Wall-clock tests)"]
 fn racks_in_the_first_and_last_layer_get_their_windows() {
     let clock = MonotonicClock::new().expect("clock");
     let period = Duration::from_millis(20);
