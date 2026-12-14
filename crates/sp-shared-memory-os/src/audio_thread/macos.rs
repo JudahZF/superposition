@@ -58,7 +58,7 @@ impl AudioThreadPolicy {
     /// the thread that created this value.
     pub fn enter(&mut self, frames: u32, sample_rate: u32) -> io::Result<()> {
         validate_format(frames, sample_rate)?;
-        // SAFETY: the handle is owned by this thread-bound value; the shim validates the format.
+        // SAFETY: the handle is owned by this thread-bound value, and the format is validated.
         let status = unsafe {
             superposition_audio_thread_policy_enter(self.handle.as_ptr(), frames, sample_rate)
         };

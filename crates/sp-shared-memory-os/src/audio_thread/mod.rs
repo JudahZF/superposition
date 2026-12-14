@@ -55,23 +55,25 @@ pub(crate) fn validate_format(frames: u32, sample_rate: u32) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioThreadPolicy, SchedulingMode};
+    use super::{
+        AudioThreadPolicy, SUPPORTED_BLOCK_FRAMES, SUPPORTED_SAMPLE_RATES, SchedulingMode,
+    };
 
+    /// Every supported format, read from the constants, so a new block size or rate is tested
+    /// on each platform's scheduler without another list to update.
     #[test]
     fn policy_validates_format_and_restores_the_dedicated_thread() {
         std::thread::spawn(|| {
             let mut policy = AudioThreadPolicy::new().expect("thread policy");
             assert!(policy.enter(127, 48_000).is_err());
             assert!(policy.enter(128, 44_100).is_err());
-            for (frames, rate) in [
-                (12, 96_000),
-                (24, 96_000),
-                (32, 48_000),
-                (64, 48_000),
-                (128, 96_000),
-                (256, 96_000),
-            ] {
-                policy.enter(frames, rate).expect("scheduling policy");
+            for (frames, rate) in SUPPORTED_BLOCK_FRAMES
+                .into_iter()
+                .flat_map(|frames| SUPPORTED_SAMPLE_RATES.map(|rate| (frames, rate)))
+            {
+                policy
+                    .enter(frames, rate)
+                    .unwrap_or_else(|error| panic!("{frames} frames at {rate} Hz: {error}"));
                 if policy.mode() == SchedulingMode::RealTime && cfg!(target_os = "macos") {
                     assert!(
                         AudioThreadPolicy::new().is_err(),
