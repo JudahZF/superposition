@@ -33,6 +33,12 @@ Test builds include callback instrumentation that records queue overflow, slot m
 
 The C AUHAL shim validates each fixed-size interleaved buffer before it enters Rust, rejects reentrancy without waiting, and requires callback retirement before the renderer is dropped. Unit tests exercise invalid callback shapes, coherent telemetry, callback retirement, failed teardown ownership, and rejected reentrancy. The detailed unsafe/FFI rules are in [real-time safety](realtime-safety.md).
 
+## Wall-clock tests
+
+A test that asserts on real elapsed time (a deadline met, a window reached, no misses while blocks run on the clock) measures the machine, not only the code. Hosted CI runners and busy workstations stall threads for milliseconds. Mark such a test `#[ignore = "wall-clock: ..."]` and run it with `--ignored` on an idle machine; take timing evidence from `cargo xtask lane-soak` or the live gates. Do not widen tolerances or change production timing code to make one pass on CI.
+
+The default suite stays deterministic: a test waits for the event it checks, such as a worker's completion, instead of a time.
+
 ## Fixtures and regression policy
 
 Keep minimal legal fixtures and generated protocol/session corpus inputs under source control; store third-party plug-ins only when their license permits redistribution. Every fixed incident should add the smallest deterministic regression at the layer where the contract was violated. Fuzzing targets parsers and protocol decoders, never production audio callbacks.

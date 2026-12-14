@@ -1,5 +1,6 @@
-# Run timing-sensitive lane-adapter tests without concurrent CPU-bound simulation suites
-# starving virtualized CI runner cores.
+# Run the lane-adapter tests, whose workers are real threads and processes, without
+# concurrent CPU-bound suites starving them. Wall-clock tests are #[ignore]d instead
+# (docs/testing.md).
 [profile.default]
 
 [[profile.default.overrides]]
