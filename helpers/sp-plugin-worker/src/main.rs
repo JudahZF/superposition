@@ -120,9 +120,6 @@ struct ProductionWorkerConfiguration {
     selection: Vst3ClassSelection,
 }
 
-/// Session sample rates, in hertz.
-const SAMPLE_RATES: [u32; 2] = [48_000, 96_000];
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum WorkerStartup {
     Standalone(StandaloneWorkerConfiguration),
@@ -329,7 +326,7 @@ fn parse_production_worker_arguments(
                     value
                         .parse::<u32>()
                         .ok()
-                        .filter(|rate| SAMPLE_RATES.contains(rate))
+                        .filter(|rate| sp_shared_memory_os::SUPPORTED_SAMPLE_RATES.contains(rate))
                         .ok_or("sample rate must be 48000 or 96000")?,
                 );
             }
