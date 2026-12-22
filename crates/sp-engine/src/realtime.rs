@@ -846,13 +846,14 @@ fn physical_output_meter(samples: &[f32], channels: usize, frames: usize) -> Rac
     let mut peaks = [0.0_f32; 64];
     let mut sums = [0.0_f32; 64];
     let mut clipped = false;
-    for frame in 0..frames {
-        for channel in 0..channels.min(64) {
-            let sample = samples[frame * channels + channel];
-            let absolute = sample.abs();
-            peaks[channel] = peaks[channel].max(absolute);
-            sums[channel] += sample * sample;
-            clipped |= sample.is_finite() && absolute >= 1.0;
+    // Each frame updates every channel at once: independent lanes, which vectorize in any build.
+    // Indexed per channel with `f32::max`, the same source gave a slower loop in some builds.
+    for frame in samples.chunks_exact(channels).take(frames) {
+        for ((sample, peak), sum) in frame.iter().zip(&mut peaks).zip(&mut sums) {
+            let level = sample.abs();
+            *peak = if level > *peak { level } else { *peak };
+            *sum += sample * sample;
+            clipped |= (1.0..f32::INFINITY).contains(&level);
         }
     }
     let mut peak = [0.0_f32; MIX_CHANNELS];
