@@ -799,26 +799,24 @@ impl<const FINITE_ONLY: bool> MeterAccumulator<FINITE_ONLY> {
         reason = "frame counts are bounded far below f32 precision limits"
     )]
     fn finish(&self, frames: usize) -> RackMeterSnapshot {
-        let channel = |lanes: &[f32; METER_LANES], fold: fn(f32, f32) -> f32| {
-            [0, 1].map(|channel| {
-                lanes
-                    .iter()
-                    .skip(channel)
-                    .step_by(MIX_CHANNELS)
-                    .copied()
-                    .reduce(fold)
-                    .unwrap_or(0.0)
+        // Left and right fold side by side, in the order of additions that one channel at a time
+        // has. Written per channel, this vectorizes in some builds and not in others.
+        fn fold(lanes: &[f32; METER_LANES], fold: impl Fn(f32, f32) -> f32) -> [f32; MIX_CHANNELS] {
+            let (frames, _) = lanes.as_chunks::<MIX_CHANNELS>();
+            frames[1..].iter().fold(frames[0], |[left, right], frame| {
+                [fold(left, frame[0]), fold(right, frame[1])]
             })
-        };
-        let peak = channel(&self.peak, f32::max);
+        }
+        let higher = |peak, level| if level > peak { level } else { peak };
+        let peak = fold(&self.peak, higher);
         let finite_peak = if FINITE_ONLY {
             peak
         } else {
-            channel(&self.finite_peak, f32::max)
+            fold(&self.finite_peak, higher)
         };
         RackMeterSnapshot {
             peak,
-            rms: channel(&self.sum, |a, b| a + b).map(|sum| (sum / frames as f32).sqrt()),
+            rms: fold(&self.sum, |sum, lane| sum + lane).map(|sum| (sum / frames as f32).sqrt()),
             clipped: finite_peak.iter().any(|&peak| peak >= 1.0),
         }
     }
