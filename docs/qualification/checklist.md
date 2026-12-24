@@ -1,5 +1,7 @@
 # Hardware verification checklist
 
+Use a dedicated Apple Silicon host with a fixed 48 kHz stereo route (for example BlackHole), or a Linux host with a chosen JACK audio interface (none chosen yet).
+
 - Route a physical or virtual loopback, retain the emitted stimulus and captured f32le stream plus provenance, then run `cargo xtask loopback --stimulus <file> --capture <file>`.
 - Trigger each fault transition on attached hardware, capture the resulting audio, and run `cargo xtask click-test --fault <name> --capture <file>`.
 - MIDI timing (no command grades this): with a real MIDI source attached to a live CoreMIDI port, record at least 100 sent/received timestamp pairs on one monotonic clock, none received before it was sent. Report count, min, mean, p50, p95, p99, and max latency. No latency limit is set yet.

@@ -306,6 +306,9 @@ impl RackSharedMemoryDispatcher {
 
     /// Dispatches a distinct stereo input to each rack in one callback batch. `sidechains`
     /// fills the aux region of every sidechained plug-in slot; `None` sends no sidechain.
+    ///
+    /// This callback operation never allocates, locks, logs, sleeps, launches a process, or
+    /// performs control IPC. `deadline` is a bounded per-block budget, not a worker wait.
     pub fn process_block_with_rack_inputs(
         &mut self,
         inputs: &[[f32; MAX_SAMPLES]; MAX_RACKS],

@@ -1,10 +1,9 @@
 //! Direct AUHAL `CoreAudio` backend for Superposition on macOS.
 //!
 //! [`MacOsAudioEndpoint`] implements [`sp_audio_io::AudioEndpoint`] for the app. It starts an
-//! [`ActiveMultiChannelDuplex`] stream for a selected route, or an [`ActiveOutput`] stereo stream
-//! on the default output device, and drives a [`sp_audio_io::ProductRenderer`]. Every stream
-//! runs at 48 kHz with a fixed [`BlockFrames`] callback size and verifies the device format
-//! before it starts.
+//! [`ActiveMultiChannelDuplex`] stream for the selected route and drives a
+//! [`sp_audio_io::ProductRenderer`]. Every stream runs at 48 kHz with a fixed [`BlockFrames`]
+//! callback size and verifies the device format before it starts.
 //!
 //! On other platforms this crate is empty.
 #![cfg(target_os = "macos")]
