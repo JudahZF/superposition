@@ -6784,10 +6784,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "sp-midi",
- "sp-shared-memory",
  "sp-shared-memory-os",
- "sp-supervisor",
 ]
 
 [[package]]

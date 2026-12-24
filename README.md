@@ -36,7 +36,7 @@ nix develop -c cargo xtask bundle-linux      # tarball and AppImage in target/bu
 
 The tarball and the AppImage hold the same tree: the app, its helpers, the Wine bridge, and the pinned Wine build. They build in a Debian 12 container, so they need glibc 2.36 or newer. See [packaging/linux/README-linux.md](packaging/linux/README-linux.md) for what the system must provide.
 
-Windows VST3 plug-ins run in one shared Wine prefix (`<app support>/wine`, or `SUPERPOSITION_WINE_PREFIX`). Install them with **Setup → Plug-ins → Run Windows program…** (an `.exe` or `.msi`; its windows appear in the editor area), then **Rescan plug-ins**. Bundles in the prefix's `Program Files/Common Files/VST3` folder, and in any folder listed in `SUPERPOSITION_WINDOWS_VST3_PATH`, are scanned under Wine. A rack can mix Linux and Windows plug-ins. A rack that holds any Windows plug-in is heard one buffer late.
+Windows VST3 plug-ins run in one shared Wine prefix (`<app support>/wine`, or `SUPERPOSITION_WINE_PREFIX`). Install them with **Setup → Plug-ins → Run Windows program** (an `.exe` or `.msi`; its windows appear in the editor area), then **Rescan bundles**. Bundles in the prefix's `Program Files/Common Files/VST3` folder, and in any folder listed in `SUPERPOSITION_WINDOWS_VST3_PATH`, are scanned under Wine. A rack can mix Linux and Windows plug-ins. A rack that holds any Windows plug-in is heard one buffer late.
 
 Audio runs through JACK (PipeWire's JACK library works). The server's rate and quantum must match the session, for example `pw-metadata -n settings 0 clock.force-quantum 128`. For real-time scheduling, grant `RLIMIT_RTPRIO` (the NixOS module below does this). Without it, Superposition asks rtkit, if it runs, for its JACK callback thread and every plug-in worker, Windows ones included, at rtkit's lower priority (usually 20).
 
@@ -56,18 +56,9 @@ The app finds its helper executables beside its own executable, the Windows ones
 
 ## Using the app
 
-The app has two views of the racks ([UI design](docs/ui-design.md)). **Overview** shows every rack as a narrow strip: its route, its eight plug-in slots with a picture of each editor, meters, a gain fader, mute, bypass, and its state. **Rack** shows the selected rack in detail: input, the chain, the plug-in's editor in a large centre pane, output, and a rail of up to 12 hot plug-ins pinned from any rack. Click a plug-in anywhere to open it in the rack view, and right-click it for the slot menu. On Linux the editor docks in the pane (**Pop out** floats it); on macOS it opens as a native window. **Setup** (⌘,) holds audio devices, MIDI, the plug-in catalog, and diagnostics. Use **Rescan plug-ins** there to fill the plug-in browser.
+The app has two views of the racks ([UI design](docs/ui-design.md)). **Overview** shows every rack as a narrow strip: its route, its eight plug-in slots, meters, a gain fader, mute, bypass, and its state. **Rack** shows the selected rack in detail: input, the chain, the plug-in's editor in a large centre pane, output, and a rail of up to 12 hot plug-ins pinned from any rack. On Linux an open editor docks in the pane; on macOS it opens as a native window. **Setup** holds audio devices, MIDI, the plug-in catalog, and diagnostics. Use **Rescan bundles** there to fill the plug-in browser.
 
-| Key | Action |
-| --- | --- |
-| ⌘S | Save |
-| ⌘N | Add a rack |
-| ⌘← / ⌘→ | Move the selected rack |
-| ⌘⇧C | Capture a scene |
-| 1–8 | Recall scenes 1–8 |
-| ⌘0–⌘9 | Show all racks, or a page |
-| ↩ | Open the selected plug-in in the rack view |
-| Esc | Close the topmost overlay |
+The [keyboard shortcuts](docs/ui-design.md#11-keyboard) are in the UI design.
 
 Audio keeps running while you:
 
@@ -100,33 +91,26 @@ Headless mode needs an explicit device and a saved session with at least one loa
 ## Remote operation
 
 ```sh
-superposition --serve [--bind ADDR] [--name NAME] [--pair]   # engine without a window
-superposition --connect HOST[:PORT] [--pair CODE] [--viewer] # show and drive it
+superposition --serve [--bind 127.0.0.1:PORT] [--name NAME] [--web DIR]   # engine without a window
+superposition --connect HOST[:PORT]                                       # show and drive it
 ```
 
-The engine prints a six-digit pairing code on its first start (or with `--pair`); a client uses it
-once, then both sides remember each other. The client shows the engine's whole UI, including
-plug-in editors. A Mac engine streams its editors only while a client is connected, and their
-native windows stay open on the Mac. One client controls at a time; others watch and may take
-control.
+The engine serves its web UI over HTTP on a loopback address only (default port 48220) and has no
+authentication, so reach it from another machine through SSH forwarding or a TLS reverse proxy.
+On macOS, plug-in editors open as native windows on the machine that runs the engine. See
+[architecture](docs/architecture.md).
 
 ## Development
 
 ```sh
 cargo xtask doctor   # platform, toolchain, workspace, and dependency-boundary checks
-cargo xtask help     # lists the hardware verification commands
+cargo xtask help     # lists every command
 cargo xtask lane-soak --frames 32 --racks mixed --duration 60s   # rack lanes on Lambda's timing
 ```
 
 `sp-rack-lane` is the per-rack lane that Superposition's dispatcher and Lambda's rack inserts share; see [rack lanes](docs/architecture.md#rack-lanes-shared-with-lambda).
 
-The hardware verification commands (`host-checker`, `compatibility`, `loopback`, `click-test`, `midi-timing`, `soak`, `bundle`) check captured evidence from real devices. See [testing](docs/testing.md).
-
-To render the UI to PNGs for visual review:
-
-```sh
-SUPERPOSITION_UI_SNAPSHOT=<dir> cargo test -p superposition --bin superposition render_show_screen_snapshots -- --ignored
-```
+The hardware verification commands (`loopback`, `click-test`) check audio captured from real devices. See [testing](docs/testing.md).
 
 On Linux, the dev shell can type-check the macOS code. zig supplies the C headers, and the Objective-C shims are skipped, so nothing links:
 
@@ -134,7 +118,7 @@ On Linux, the dev shell can type-check the macOS code. zig supplies the C header
 nix develop -c env SUPERPOSITION_SKIP_NATIVE_SHIMS=1 cargo clippy --workspace --all-targets --target aarch64-apple-darwin
 ```
 
-CI (`.github/workflows/ci.yml`) runs doctor, formatting, Clippy, tests, coverage, `cargo-deny`, and `cargo-audit` on macOS. On Linux, it runs doctor, formatting, the NixOS module check, Clippy for Linux and macOS, the tests, the JACK test, and the Wine check. Live timing needs real audio hardware and does not run in CI.
+CI (`.github/workflows/ci.yml`) runs doctor, formatting, Clippy, tests, a bundle smoke test, and `cargo-deny` on macOS. On Linux, it runs doctor, formatting, the NixOS module check, Clippy for Linux and macOS, the tests, the JACK test, and the Wine check. Live timing needs real audio hardware and does not run in CI.
 
 ## Documentation
 

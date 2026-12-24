@@ -8,33 +8,33 @@ No brand image has been copied into the project. Do not extract, trace, recolor,
 
 ## Approved interface tokens
 
-The application chrome follows the rack UI brief in [ui-design.md](ui-design.md), not the brand board. Its palette is T3 Code's dark theme. `crates/sp-ui/src/design/tokens.rs` is the sole canonical source for colour values, spacing, radii, and fixed dimensions; the renderer resolves every colour through one token bridge, and a source test fails if a palette literal appears anywhere else.
+The application chrome follows the rack UI brief in [ui-design.md](ui-design.md), not the brand board. Its palette is T3 Code's dark theme. The `@theme` block in `web/src/index.css` holds the colour values; `web/src/lib/tokens.ts` repeats them for TypeScript and holds the fixed dimensions.
 
-| Token | Value | Use |
-| --- | --- | --- |
-| `Base` | `#0A0A0A` | window background |
-| `Surface` | `#111111` | cards, rails, popovers, the scene bar |
-| `Text` | `#F5F5F5` | primary text, lit meter segments, fader thumbs |
-| `Dim` | `#818181` | labels, secondary text, tick marks |
-| `Faint` | `#4D4D4D` | disabled text, empty-slot outlines |
-| `Hairline` | `#232323` | card borders and dividers |
-| `SegmentOff` | `#262626` | unlit meter segments, tracks, neutral chips |
-| `HoverFill` | `#1A1A1A` | row and button hover |
-| `Accent` | `#346BF1` | selection rings, the active tab, scene, and page, primary buttons |
-| `AccentText` | `#FFFFFF` | text on an accent fill |
-| `Success` | `#10B981` | the ready dot |
-| `Warn` | `#FE9A00` | loading and recovering states, mute lit, route warnings |
-| `WarnTint` | `#312108` | behind lit warn controls and chips |
-| `Fault` | `#FB414A` | missing and failed states, top meter segments, the fault banner |
-| `FaultTint` | `#301214` | fault banner background |
-| `Info` | `#3B82F6` | bypass lit, sidechain chips, mapped CCs |
-| `InfoTint` | `#111C2D` | behind lit info controls and sidechain chips |
+| Token | Use |
+| --- | --- |
+| `Base` | window background |
+| `Surface` | cards, rails, popovers, the scene bar |
+| `Text` | primary text, lit meter segments, fader thumbs |
+| `Dim` | labels, secondary text, tick marks |
+| `Faint` | disabled text, empty-slot outlines |
+| `Hairline` | card borders and dividers |
+| `SegmentOff` | unlit meter segments, tracks, neutral chips |
+| `HoverFill` | row and button hover |
+| `Accent` | selection rings, the active tab, scene, and page, primary buttons |
+| `AccentText` | text on an accent fill |
+| `Success` | the ready dot |
+| `Warn` | loading and recovering states, mute lit, route warnings |
+| `WarnTint` | behind lit warn controls and chips |
+| `Fault` | missing and failed states, top meter segments, the fault banner |
+| `FaultTint` | fault banner background |
+| `Info` | bypass lit, sidechain chips, mapped CCs |
+| `InfoTint` | behind lit info controls and sidechain chips |
 
-States always show as a word beside a coloured dot (Ready, Loading, Bypassed, Missing, Failed, Recovering, Not loaded); colour never carries meaning alone. `crates/sp-ui/src/design/theme.rs` lists every foreground/background pairing the renderer draws and tests each against WCAG AA (4.5:1 for text, 3:1 for boundaries). Faint text is reserved for disabled and decorative content, and hovered rows promote secondary text to `Text` because `Dim` on `HoverFill` falls below 4.5:1. `Hairline` card borders are decorative; selection uses the accent ring, which meets 3:1.
+States always show as a word beside a coloured dot (Ready, Loading, Bypassed, Missing, Failed, Recovering, Not loaded); colour never carries meaning alone. `web/src/superposition.test.tsx` tests the main foreground/background pairings against WCAG AA (4.5:1 for text). Faint text is reserved for disabled and decorative content, and hovered rows promote secondary text to `Text` because `Dim` on `HoverFill` falls below 4.5:1. `Hairline` card borders are decorative; selection uses the accent ring, which meets 3:1.
 
 ## Application-UI fonts
 
-The app UI embeds Inter Regular and SemiBold and IBM Plex Mono Regular from `crates/sp-ui/assets/fonts/`. The Inter files are static 400 and 600 instances of Inter 4.1's variable font (from the nixpkgs `inter` package, cut with fontTools' `varLib.instancer`); Plex Mono comes from the IBM Plex repository. Both are licensed under the SIL Open Font License 1.1; the license texts are stored alongside the payloads (`OFL-Inter.txt`, `OFL-IBMPlexMono.txt`) and permit app embedding and redistribution. Inter sets interface text; Plex Mono sets numbers, routes, and key hints. egui's bundled Hack and icon fonts supply any symbol both lack. The embedded UI fonts are separate from the release asset manifest below: the manifest's font entries (with hashes and approval records) still gate `cargo xtask bundle --profile release` for production payloads.
+The app UI embeds Inter Regular and SemiBold and IBM Plex Mono Regular from `web/public/fonts/`. The Inter files are static 400 and 600 instances of Inter 4.1's variable font (from the nixpkgs `inter` package, cut with fontTools' `varLib.instancer`); Plex Mono comes from the IBM Plex repository. Both are licensed under the SIL Open Font License 1.1; the license texts are stored alongside the payloads (`OFL-Inter.txt`, `OFL-IBMPlexMono.txt`) and permit app embedding and redistribution. Inter sets interface text; Plex Mono sets numbers, routes, and key hints. The embedded UI fonts are separate from the release asset manifest below: the manifest's font entries (with hashes and approval records) still gate `cargo xtask bundle --profile release` for production payloads.
 
 ## Release assets and provenance
 

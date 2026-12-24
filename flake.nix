@@ -137,7 +137,6 @@
                     "clippy"
                     "rustfmt"
                     "rust-src"
-                    "llvm-tools-preview"
                   ];
                   targets =
                     [ "aarch64-apple-darwin" ]
@@ -149,8 +148,6 @@
                 # Verification tools `cargo xtask doctor` requires.
                 pkgs.cargo-nextest
                 pkgs.cargo-deny
-                pkgs.cargo-audit
-                pkgs.cargo-llvm-cov
               ]
               ++ lib.optionals linux (
                 [
@@ -159,7 +156,6 @@
                   pkgs.pipewire.jack # pw-jack on a PipeWire desktop
                   pkgs.libxcb
                   pkgs.xorg-server # Xvfb, the engine-owned editor display
-                  pkgs.xdotool
                   pkgs.squashfsTools # mksquashfs for the AppImage
                   wine
                 ]

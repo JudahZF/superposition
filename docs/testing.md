@@ -19,13 +19,11 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo nextest run --workspace --all-features
 cargo deny check
-cargo audit
-cargo llvm-cov nextest --workspace --all-features
 ```
 
-`cargo xtask doctor` reports whether the workspace is ready to run those checks, including `nextest`, `cargo-deny`, `cargo-audit`, and `cargo-llvm-cov`. Its implementation-readiness result is intentionally separate from hardware certification. The doctor also lists optional tooling such as `VST3_SDK_DIR`, CMake, and Xcode; their absence does not fail a static check.
+`cargo xtask doctor` reports whether the workspace is ready to run those checks. Its implementation-readiness result is intentionally separate from hardware certification. `deny.toml` holds the ignored advisories, each with its reason.
 
-Hosted macOS CI runs the static checks and a cross-target Apple Silicon compile. It does not run live audio, loopback, external MIDI, the installed plug-in corpus, or a soak. LLVM coverage in CI covers the testable static workspace scope; it is not a real-time performance measurement.
+Hosted macOS CI runs the static checks natively on Apple Silicon. It does not run live audio, loopback, external MIDI, or a soak.
 
 ## Real-time checks
 
@@ -60,18 +58,12 @@ The first scans the bundle with the Windows scanner under Wine, launches the Win
 
 ## Hardware verification commands
 
-These commands are evidence gates, not success-reporting scaffolds. `compatibility` structurally parses `compatibility/corpus.toml` schema version 2 and requires every mandatory fixture to exist, scan, and meet `expected = "pass"`. The checked-in mandatory entry deliberately names a licensed installed fixture, so it fails closed until that fixture is provided.
+These commands are evidence gates, not success-reporting scaffolds.
 
-The product AUHAL path is duplex. The `loopback` qualification command still requires externally captured `--capture` and emitted `--stimulus` f32le evidence so its latency claim is based on an independently observed physical or virtual loop; missing capture fails. `click-test --capture <f32le>` measures maximum and RMS adjacent-sample derivative from captured audio only. `midi-timing --events <json>` requires a live CoreMIDI port and at least 100 externally recorded `coremidi` sent/received timestamp pairs, then records min/mean/p50/p95/p99/max latency. `soak --hours <n> --metrics <json>` validates a supervisor report with attached hardware, operator acknowledgement, uninterrupted processes, post-warm-up RSS/end samples (no sustained growth above 5% by default), and zero unexpected faults; `--smoke` cannot qualify it.
+The product AUHAL path is duplex. The `loopback` qualification command still requires externally captured `--capture` and emitted `--stimulus` f32le evidence so its latency claim is based on an independently observed physical or virtual loop; missing capture fails. `click-test --capture <f32le>` measures maximum and RMS adjacent-sample derivative from captured audio only.
 
-Every report records `certified: false`; no command certifies the product. Missing captures, manual review, unavailable platform input, absent hardware, malformed artifacts, or incomplete supervisor evidence return a non-zero result. Artifact field definitions and the operator checklist are in [artifact schema](qualification/artifact-schema.md) and [checklist](qualification/checklist.md).
+Both reports record `certified: false`; no command certifies the product. Missing captures and malformed artifacts return a non-zero result. Artifact field definitions are in [artifact schema](qualification/artifact-schema.md). The [checklist](qualification/checklist.md) lists every hardware measurement, including MIDI timing and the long soak, which no command grades.
 
-## UI snapshots
+## Web UI
 
-The UI renders headlessly for visual review. `SUPERPOSITION_UI_SNAPSHOT=<dir> cargo test -p superposition --bin superposition render_show_screen_snapshots -- --ignored` software-rasterizes a fixture show (eight racks, generated editor pictures, sidechains, hot plug-ins, live meters) into PNGs: the overview at 1920×1080 and at the default 1180×720 window, the rack view at 1920×1080, on the laptop preset, and with twelve hot plug-ins on the default window, the rack view with no slot selected, the laptop overview with the fault banner, the route and sidechain popovers, the slot menu, the plug-in picker, scene capture, the Diagnostics setup page, the offline recovery modal, pages (with sixteen pages on the default window), and an empty session. No window or GPU is used, so it runs in any shell. The rasterizer samples egui's font atlas approximately; faint marks on accent fills are rasterizer artifacts, not UI.
-
-`crates/sp-ui` tests every foreground/background pairing the renderer draws against WCAG AA, and a source test fails if a palette literal, literal dimension, or egui colour constructor appears outside the token bridge. Keyboard, VoiceOver, and 1x/2x Retina passes still need the running app.
-
-## Dependency audit scope
-
-The workspace and release target are aarch64 macOS. `quick-xml` advisories `RUSTSEC-2026-0194` and `RUSTSEC-2026-0195` are ignored only because the affected versions enter `Cargo.lock` through Linux-specific xcb/Wayland edges and are not compiled into macOS binaries. The exceptions are recorded in `.cargo/audit.toml` and `deny.toml`; remove them before adding any Linux target. Unmaintained transitive-crate notices remain visible warnings.
+`pnpm --dir web run check` type-checks, tests, and builds the web UI. `web/src/superposition.test.tsx` checks the main foreground/background pairings against WCAG AA. Keyboard, VoiceOver, and 1x/2x Retina passes still need the running app.
