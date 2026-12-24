@@ -156,17 +156,17 @@ The headless host reports callbacks, rack completions, deadline misses, fallback
 and output levels (see the README). The opt-in live tests are `#[ignore]`d and need
 explicit environment variables, so they never run in the normal suite:
 
-| Test | Enable with | Also needs |
-| --- | --- | --- |
-| `live_save_check` | `SUPERPOSITION_LIVE_SAVE_CHECK=1` | `SUPERPOSITION_LIVE_SAVE_SESSION`, `SUPERPOSITION_HELPERS_DIR` |
-| `live_scene_check` | `SUPERPOSITION_LIVE_SCENE_CHECK=1` | `SUPERPOSITION_LIVE_SCENE_SESSION`, `SUPERPOSITION_LIVE_SCENE_APP_SUPPORT`, `SUPERPOSITION_LIVE_SCENE_FRAMES`, `SUPERPOSITION_HELPERS_DIR` |
-| `live_editor_check` | `SUPERPOSITION_LIVE_EDITOR_CHECK=1` | `SUPERPOSITION_LIVE_EDITOR_SESSION`, `SUPERPOSITION_LIVE_EDITOR_APP_SUPPORT`, `SUPERPOSITION_LIVE_EDITOR_DEVICE`, `SUPERPOSITION_HELPERS_DIR` |
-| `live_topology_check` | `SUPERPOSITION_LIVE_TOPOLOGY_CHECK=1` | `SUPERPOSITION_LIVE_TOPOLOGY_SESSION`, `SUPERPOSITION_HELPERS_DIR` |
+| Test | Needs |
+| --- | --- |
+| `live_save_check` | `SUPERPOSITION_LIVE_SAVE_SESSION`, `SUPERPOSITION_HELPERS_DIR` |
+| `live_scene_check` | `SUPERPOSITION_LIVE_SCENE_SESSION`, `SUPERPOSITION_LIVE_SCENE_APP_SUPPORT`, `SUPERPOSITION_HELPERS_DIR` |
+| `live_editor_check` | `SUPERPOSITION_LIVE_EDITOR_SESSION`, `SUPERPOSITION_LIVE_EDITOR_APP_SUPPORT`, `SUPERPOSITION_LIVE_EDITOR_FRAMES`, `SUPERPOSITION_HELPERS_DIR` |
+| `live_topology_check` | `SUPERPOSITION_LIVE_TOPOLOGY_SESSION`, `SUPERPOSITION_HELPERS_DIR` |
+| `live_maintenance_check` | `SUPERPOSITION_MAINTENANCE_SESSION`, `SUPERPOSITION_MAINTENANCE_ARTIFACT_ROOT`, `SUPERPOSITION_MAINTENANCE_PLUGIN_BUNDLE`, `SUPERPOSITION_HELPERS_DIR`; opens no audio device |
 
 For example:
 
 ```sh
-SUPERPOSITION_LIVE_SAVE_CHECK=1 \
 SUPERPOSITION_LIVE_SAVE_SESSION="$HOME/Library/Application Support/Superposition/Default.superposition" \
 SUPERPOSITION_HELPERS_DIR="$PWD/target/release" \
 cargo test --release -p superposition live_save_check -- --ignored --nocapture

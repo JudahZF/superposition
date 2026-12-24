@@ -7,13 +7,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use midir::os::unix::VirtualOutput;
 use sp_audio_io::{
-    BlockFrames, InterleavedStereoF32, OutputRenderer, ProductControl, ProductRenderer,
-    prepare_product_scenes,
+    BlockFrames, MultiChannelDuplexF32, MultiChannelDuplexRenderer, ProductControl,
+    ProductRenderer, prepare_product_scenes,
 };
 use sp_engine::PreparedGraph;
 use sp_midi::{
-    BoundedMidiEvents, MidiInput, MidiLearnTable, MidiMappingPublisher, MidiMappingTarget,
-    MidirInput,
+    BoundedMidiEvents, MidiLearnTable, MidiMappingPublisher, MidiMappingTarget, MidirInput,
 };
 use sp_model::{Scene, SceneId, Session};
 
@@ -106,7 +105,7 @@ fn virtual_source_reaches_midi_ingress_and_product_scene() {
     let deadline = Instant::now() + Duration::from_secs(3);
     while received.len() < messages.len() && Instant::now() < deadline {
         let mut block = BoundedMidiEvents::new();
-        observer.drain_into(&mut block).expect("drain MIDI ingress");
+        observer.drain_into(&mut block);
         received.extend(
             block
                 .as_slice()
@@ -126,8 +125,9 @@ fn virtual_source_reaches_midi_ingress_and_product_scene() {
     let deadline = Instant::now() + Duration::from_secs(3);
     while telemetry.current_scene() != Some(1) && Instant::now() < deadline {
         let mut samples = [0.0_f32; 256];
-        let block = InterleavedStereoF32::new(&mut samples, BlockFrames::Frames128)
-            .expect("fixed stereo block");
+        let block =
+            MultiChannelDuplexF32::new(&[0.0; 256], &mut samples, 2, 2, BlockFrames::Frames128)
+                .expect("fixed stereo block");
         let _ = renderer.render(block);
         std::thread::sleep(Duration::from_millis(5));
     }

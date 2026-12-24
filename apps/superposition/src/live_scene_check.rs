@@ -59,17 +59,12 @@ fn scene_with_output_level(
 }
 
 #[test]
-#[ignore = "starts approved BlackHole audio; explicit SUPERPOSITION_LIVE_SCENE_CHECK=1 required"]
+#[ignore = "starts approved BlackHole audio; needs SUPERPOSITION_LIVE_SCENE_SESSION"]
 #[allow(
     clippy::too_many_lines,
     reason = "the live endpoint must be stopped before final assertions and parameter reads"
 )]
 fn pro_q_scene_recall_keeps_blackhole_audio_healthy() {
-    assert_eq!(
-        required_env("SUPERPOSITION_LIVE_SCENE_CHECK"),
-        "1",
-        "explicit SUPERPOSITION_LIVE_SCENE_CHECK=1 is required"
-    );
     let session_path = PathBuf::from(required_env("SUPERPOSITION_LIVE_SCENE_SESSION"));
     let app_support = PathBuf::from(required_env("SUPERPOSITION_LIVE_SCENE_APP_SUPPORT"));
     let helpers = PathBuf::from(required_env("SUPERPOSITION_HELPERS_DIR"));
@@ -213,8 +208,7 @@ fn pro_q_scene_recall_keeps_blackhole_audio_healthy() {
     let mut control = prepared.control;
     let _mapping_publisher = prepared.mapping_publisher;
     let _mappings = prepared.mappings;
-    let mut endpoint =
-        PlatformAudioEndpoint::with_renderer(prepared.renderer).allow_device_reconfiguration();
+    let mut endpoint = PlatformAudioEndpoint::with_renderer(prepared.renderer);
     let started_audio = endpoint.start_route(route.clone());
     let mut run_error = started_audio
         .as_ref()

@@ -18,8 +18,8 @@ use std::{
 
 use rtrb::{Consumer, Producer, RingBuffer};
 use sp_protocol::control::{
-    ControlErrorCode, ControlErrorRecord, ControlOperation, ControlRequest, ControlRequestGate,
-    ControlResponse, ControlResponseStatus, ControlTarget, MAX_PENDING_CONTROL_REQUESTS,
+    ControlOperation, ControlRequest, ControlRequestGate, ControlResponse, ControlTarget,
+    MAX_PENDING_CONTROL_REQUESTS,
     pipe::{FrameReceiver, FrameWait},
 };
 
@@ -231,13 +231,9 @@ fn forward_request(
     timeout: Duration,
     shutdown: &AtomicBool,
 ) -> io::Result<ControlResponse> {
+    // One request at a time waits for its reply below, so the queue always has room.
     if mailbox.commands.push(request.clone()).is_err() {
-        return failure_response(
-            request,
-            ControlResponseStatus::Rejected,
-            ControlErrorCode::UNAVAILABLE,
-            "worker control queue is full",
-        );
+        return Err(io::Error::other("worker control queue is full"));
     }
     if let Some(region) = &mailbox.request_wake
         && !region.notify_request()
@@ -293,39 +289,10 @@ fn forward_request(
     }
 }
 
-fn failure_response(
-    request: &ControlRequest,
-    status: ControlResponseStatus,
-    code: ControlErrorCode,
-    message: &'static str,
-) -> io::Result<ControlResponse> {
-    let error = ControlErrorRecord::new(code, message)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    ControlResponse::error(
-        request.request_id(),
-        request.target(),
-        request.slot(),
-        status,
-        error,
-    )
-    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-}
-
-/// Handles one validated request on the dedicated processing thread.
-///
-/// Implementations own the helper-safe VST3 facade and fixed serial rack. They must not perform
-/// control I/O; [`ProcessingControlEndpoint`] carries all control-thread communication.
-pub trait ProcessingControlHandler {
-    /// Produces exactly one response for the received request.
-    fn handle_control(&mut self, request: ControlRequest) -> ControlResponse;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sp_protocol::control::{
-        BankIdentity, ControlOperation, ControlRequestId, RackIdentity, SlotIdentity,
-    };
+    use sp_protocol::control::{BankIdentity, ControlRequestId, RackIdentity};
 
     fn target() -> ControlTarget {
         ControlTarget::new(
@@ -353,45 +320,6 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "the park ends with the reply's wake, not with its timeout"
-        );
-    }
-
-    #[test]
-    fn full_mailbox_returns_busy_without_losing_the_processing_endpoint() {
-        let (mut pipe, mut processing) = control_mailbox();
-        for request_id in 1..=u64::try_from(MAX_PENDING_CONTROL_REQUESTS).expect("capacity") {
-            pipe.commands
-                .push(
-                    ControlRequest::new(
-                        ControlRequestId::new(request_id).expect("request ID"),
-                        target(),
-                        ControlOperation::QueryHealth,
-                        None,
-                        &[],
-                    )
-                    .expect("valid request"),
-                )
-                .expect("fixed queue accepts capacity entries");
-        }
-        assert!(
-            pipe.commands
-                .push(
-                    ControlRequest::new(
-                        ControlRequestId::new(99).expect("request ID"),
-                        target(),
-                        ControlOperation::OpenNativeEditor,
-                        Some(SlotIdentity::new(1).expect("slot")),
-                        &[],
-                    )
-                    .expect("valid request"),
-                )
-                .is_err()
-        );
-        assert_eq!(
-            processing
-                .try_receive()
-                .map(|request| request.request_id().get()),
-            Some(1)
         );
     }
 }

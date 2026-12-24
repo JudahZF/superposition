@@ -8,18 +8,16 @@
 mod realtime;
 
 pub use realtime::{
-    JOIN_FADE_FRAMES, MAX_DRY_DELAY_FRAMES, MAX_MIX_FRAMES, MAX_TRANSITION_FRAMES,
-    MIN_TRANSITION_FRAMES, MIX_CHANNELS, MixError, MixerLane, RackAudioSource, RackMeterSnapshot,
-    RackSettings, RealtimeRackMixer, SidechainSources, WET_RECOVERY_BLOCKS, lane_permutation,
-    permute_lanes, stereo_meter,
+    JOIN_FADE_FRAMES, MAX_DRY_DELAY_FRAMES, MAX_MIX_FRAMES, MIN_TRANSITION_FRAMES, MIX_CHANNELS,
+    MixError, MixerLane, RackAudioSource, RackMeterSnapshot, RackSettings, RealtimeRackMixer,
+    SidechainSources, WET_RECOVERY_BLOCKS, lane_permutation, permute_lanes, stereo_meter,
 };
 
 use sp_model::{
-    ChannelLayout, EntityKind, MAX_RACKS, MAX_SLOTS_PER_RACK, PhysicalChannels, PluginSlot,
-    RackChannelRoute, RackTopology, Session, SlotSidechain, ValidationError,
+    ChannelLayout, MAX_RACKS, MAX_SLOTS_PER_RACK, PhysicalChannels, PluginSlot, RackChannelRoute,
+    Session, SlotSidechain, ValidationError,
 };
-pub use sp_rack_lane::{FallbackReason, GateOutcome, RackGate, RackGateState, WorkerObservation};
-use thiserror::Error;
+pub use sp_rack_lane::{FallbackReason, GateOutcome};
 
 /// A fixed-capacity graph prepared from a valid session model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,99 +31,47 @@ impl PreparedGraph {
     ///
     /// # Errors
     ///
-    /// Returns [`PrepareError`] when the model violates a capacity or validation
-    /// contract, or requests a topology or channel layout the engine does not support.
-    pub fn compile(session: &Session) -> Result<Self, PrepareError> {
-        if session.racks.len() > MAX_RACKS {
-            return Err(PrepareError::TooManyRacks {
-                found: session.racks.len(),
-                capacity: MAX_RACKS,
-            });
-        }
-        for (rack_index, rack) in session.racks.iter().enumerate() {
-            if rack.slots.len() > MAX_SLOTS_PER_RACK {
-                return Err(PrepareError::TooManySlots {
-                    rack_index,
-                    found: rack.slots.len(),
-                    capacity: MAX_SLOTS_PER_RACK,
-                });
-            }
-        }
-        session
-            .validate_for_alpha()
-            .map_err(PrepareError::InvalidSession)?;
+    /// Returns [`ValidationError`] when the model is invalid.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the model's validation accepts a reference that does not exist.
+    pub fn compile(session: &Session) -> Result<Self, ValidationError> {
+        session.validate_for_alpha()?;
 
         let mut graph = Self::empty();
-        for (rack_index, rack) in session.racks.iter().enumerate() {
-            if rack.topology != RackTopology::Serial {
-                return Err(PrepareError::UnsupportedTopology {
-                    rack_index,
-                    topology: rack.topology,
+        for (prepared, rack) in graph.racks.iter_mut().zip(&session.racks) {
+            let route = session
+                .rack_routes
+                .get(&rack.id)
+                .copied()
+                .unwrap_or_else(|| {
+                    // Without a route the source and the endpoint have the same layout.
+                    let endpoint = session
+                        .endpoints
+                        .iter()
+                        .find(|endpoint| endpoint.id == rack.endpoint_id)
+                        .expect("validated endpoint reference");
+                    let channels = default_physical_channels(&endpoint.layout);
+                    RackChannelRoute {
+                        input: Some(channels),
+                        output: channels,
+                    }
+                });
+            let mut slots = [None; MAX_SLOTS_PER_RACK];
+            for (prepared, slot) in slots.iter_mut().zip(&rack.slots) {
+                *prepared = Some(PreparedSlot {
+                    sidechain: prepare_sidechain(session, slot),
                 });
             }
-
-            let source = session
-                .sources
-                .iter()
-                .position(|source| source.id == rack.source_id)
-                .ok_or_else(|| {
-                    PrepareError::InvalidSession(ValidationError::UnknownReference {
-                        owner: EntityKind::Rack,
-                        reference: EntityKind::Source,
-                        id: rack.source_id.0.clone(),
-                    })
-                })?;
-            let endpoint = session
-                .endpoints
-                .iter()
-                .position(|endpoint| endpoint.id == rack.endpoint_id)
-                .ok_or_else(|| {
-                    PrepareError::InvalidSession(ValidationError::UnknownReference {
-                        owner: EntityKind::Rack,
-                        reference: EntityKind::Endpoint,
-                        id: rack.endpoint_id.0.clone(),
-                    })
-                })?;
-            let route = session.rack_routes.get(&rack.id).copied();
-            let input_channels = route.map_or_else(
-                || Some(default_physical_channels(&session.sources[source].layout)),
-                |route| route.input,
-            );
-            let output_channels = route.map_or_else(
-                || default_physical_channels(&session.endpoints[endpoint].layout),
-                |route| route.output,
-            );
-            let input_layout =
-                input_channels.map_or_else(|| output_channels.layout(), PhysicalChannels::layout);
-            let source_layout = PreparedChannelLayout::try_from(&input_layout)
-                .map_err(|layout| PrepareError::UnsupportedChannelLayout { rack_index, layout })?;
-            let endpoint_layout = PreparedChannelLayout::try_from(&output_channels.layout())
-                .map_err(|layout| PrepareError::UnsupportedChannelLayout { rack_index, layout })?;
-            if route.is_none() && source_layout != endpoint_layout {
-                return Err(PrepareError::MismatchedChannelLayouts {
-                    rack_index,
-                    source_layout,
-                    endpoint_layout,
-                });
-            }
-            let conversion = PreparedChannelConversion::between(source_layout, endpoint_layout);
-
-            let mut prepared = PreparedRack::new(
-                source,
-                endpoint,
-                source_layout,
-                endpoint_layout,
-                conversion,
-                RackChannelRoute {
-                    input: input_channels,
-                    output: output_channels,
-                },
-                &rack.slots,
-            );
-            for (slot, model_slot) in prepared.slots.iter_mut().flatten().zip(&rack.slots) {
-                slot.sidechain = prepare_sidechain(session, model_slot)?;
-            }
-            graph.racks[rack_index] = Some(prepared);
+            *prepared = Some(PreparedRack {
+                source_layout: route.input.unwrap_or(route.output).into(),
+                endpoint_layout: route.output.into(),
+                input_channels: route.input,
+                output_channels: route.output,
+                slots,
+                slot_count: rack.slots.len(),
+            });
             graph.rack_count += 1;
         }
         Ok(graph)
@@ -154,44 +100,31 @@ impl PreparedGraph {
 }
 
 /// Resolves a slot's sidechain source to fixed callback data. Rack sources become graph positions.
-fn prepare_sidechain(
-    session: &Session,
-    slot: &PluginSlot,
-) -> Result<Option<PreparedSidechain>, PrepareError> {
-    match &slot.sidechain {
-        None => Ok(None),
-        Some(SlotSidechain::PhysicalInput(PhysicalChannels::Stereo { left, right })) => {
-            Ok(Some(PreparedSidechain::PhysicalInput {
+fn prepare_sidechain(session: &Session, slot: &PluginSlot) -> Option<PreparedSidechain> {
+    Some(match slot.sidechain.as_ref()? {
+        SlotSidechain::PhysicalInput(PhysicalChannels::Stereo { left, right }) => {
+            PreparedSidechain::PhysicalInput {
                 left: *left,
                 right: *right,
-            }))
+            }
         }
-        Some(SlotSidechain::PhysicalInput(PhysicalChannels::Mono { .. })) => Err(
-            PrepareError::InvalidSession(ValidationError::MonoSidechain {
-                slot_id: slot.id.0.clone(),
-            }),
+        SlotSidechain::PhysicalInput(PhysicalChannels::Mono { .. }) => {
+            unreachable!("validated sidechain inputs are stereo pairs")
+        }
+        SlotSidechain::RackOutput(source) => PreparedSidechain::RackOutput(
+            session
+                .racks
+                .iter()
+                .position(|rack| rack.id == *source)
+                .expect("validated sidechain rack reference"),
         ),
-        Some(SlotSidechain::RackOutput(source)) => session
-            .racks
-            .iter()
-            .position(|rack| rack.id == *source)
-            .map(|index| Some(PreparedSidechain::RackOutput(index)))
-            .ok_or_else(|| {
-                PrepareError::InvalidSession(ValidationError::UnknownReference {
-                    owner: EntityKind::PluginSlot,
-                    reference: EntityKind::Rack,
-                    id: source.0.clone(),
-                })
-            }),
-    }
+    })
 }
 
 fn default_physical_channels(layout: &ChannelLayout) -> PhysicalChannels {
     match layout {
         ChannelLayout::Mono => PhysicalChannels::Mono { channel: 0 },
-        ChannelLayout::Stereo | ChannelLayout::Discrete { .. } => {
-            PhysicalChannels::Stereo { left: 0, right: 1 }
-        }
+        ChannelLayout::Stereo => PhysicalChannels::Stereo { left: 0, right: 1 },
     }
 }
 
@@ -204,69 +137,15 @@ impl Default for PreparedGraph {
 /// A fixed-capacity prepared rack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreparedRack {
-    source_index: usize,
-    endpoint_index: usize,
     source_layout: PreparedChannelLayout,
     endpoint_layout: PreparedChannelLayout,
-    conversion: PreparedChannelConversion,
     input_channels: Option<PhysicalChannels>,
     output_channels: PhysicalChannels,
-    fallback: PreparedFallbackRoute,
     slots: [Option<PreparedSlot>; MAX_SLOTS_PER_RACK],
     slot_count: usize,
 }
 
 impl PreparedRack {
-    fn new(
-        source_index: usize,
-        endpoint_index: usize,
-        source_layout: PreparedChannelLayout,
-        endpoint_layout: PreparedChannelLayout,
-        conversion: PreparedChannelConversion,
-        route: RackChannelRoute,
-        model_slots: &[PluginSlot],
-    ) -> Self {
-        let mut slots = [None; MAX_SLOTS_PER_RACK];
-        let mut index = 0;
-        while index < model_slots.len() {
-            slots[index] = Some(PreparedSlot {
-                parameter_count: model_slots[index].parameters.values.len(),
-                sidechain: None,
-            });
-            index += 1;
-        }
-        Self {
-            source_index,
-            endpoint_index,
-            source_layout,
-            endpoint_layout,
-            conversion,
-            input_channels: route.input,
-            output_channels: route.output,
-            fallback: PreparedFallbackRoute::DelayedDry,
-            slots,
-            slot_count: model_slots.len(),
-        }
-    }
-
-    /// Returns this rack's source position in `Session::sources`.
-    #[must_use]
-    pub const fn source_index(&self) -> usize {
-        self.source_index
-    }
-
-    /// Returns this rack's endpoint position in `Session::endpoints`.
-    #[must_use]
-    pub const fn endpoint_index(&self) -> usize {
-        self.endpoint_index
-    }
-
-    /// Returns this rack's output layout. This is retained as the legacy route layout accessor.
-    #[must_use]
-    pub const fn layout(&self) -> PreparedChannelLayout {
-        self.endpoint_layout
-    }
-
     /// Returns the source layout accepted by this route.
     #[must_use]
     pub const fn source_layout(&self) -> PreparedChannelLayout {
@@ -279,12 +158,6 @@ impl PreparedRack {
         self.endpoint_layout
     }
 
-    /// Returns the explicit source-to-endpoint conversion selected at preparation time.
-    #[must_use]
-    pub const fn conversion(&self) -> PreparedChannelConversion {
-        self.conversion
-    }
-
     /// Returns selected zero-based input channels, or `None` for an instrument rack.
     #[must_use]
     pub const fn input_channels(&self) -> Option<PhysicalChannels> {
@@ -295,12 +168,6 @@ impl PreparedRack {
     #[must_use]
     pub const fn output_channels(&self) -> PhysicalChannels {
         self.output_channels
-    }
-
-    /// Returns the deterministic fallback route for this rack.
-    #[must_use]
-    pub const fn fallback(&self) -> PreparedFallbackRoute {
-        self.fallback
     }
 
     /// Returns the number of prepared slots.
@@ -319,17 +186,10 @@ impl PreparedRack {
 /// Fixed metadata retained for a prepared plug-in slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreparedSlot {
-    parameter_count: usize,
     sidechain: Option<PreparedSidechain>,
 }
 
 impl PreparedSlot {
-    /// Returns the number of persisted normalized parameters for this slot.
-    #[must_use]
-    pub const fn parameter_count(&self) -> usize {
-        self.parameter_count
-    }
-
     /// Returns where this slot's sidechain audio comes from, if it has one.
     #[must_use]
     pub const fn sidechain(&self) -> Option<PreparedSidechain> {
@@ -360,45 +220,11 @@ pub enum PreparedChannelLayout {
     Stereo,
 }
 
-/// Explicit conversion applied by a prepared route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PreparedChannelConversion {
-    /// Source and endpoint have the same channel count.
-    Direct,
-    /// Duplicate the mono source to both stereo destination channels.
-    MonoToStereo,
-    /// Mix stereo source channels equally into the mono destination channel.
-    StereoToMono,
-}
-
-impl PreparedChannelConversion {
-    const fn between(source: PreparedChannelLayout, endpoint: PreparedChannelLayout) -> Self {
-        match (source, endpoint) {
-            (PreparedChannelLayout::Mono, PreparedChannelLayout::Mono)
-            | (PreparedChannelLayout::Stereo, PreparedChannelLayout::Stereo) => Self::Direct,
-            (PreparedChannelLayout::Mono, PreparedChannelLayout::Stereo) => Self::MonoToStereo,
-            (PreparedChannelLayout::Stereo, PreparedChannelLayout::Mono) => Self::StereoToMono,
-        }
-    }
-}
-
-/// Deterministic fallback route available without worker audio.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PreparedFallbackRoute {
-    /// Use latency-matched source input through the prepared channel conversion.
-    DelayedDry,
-    /// Use silence when an effect-style dry path is unavailable.
-    Silence,
-}
-
-impl TryFrom<&ChannelLayout> for PreparedChannelLayout {
-    type Error = ChannelLayout;
-
-    fn try_from(layout: &ChannelLayout) -> Result<Self, Self::Error> {
-        match layout {
-            ChannelLayout::Mono => Ok(Self::Mono),
-            ChannelLayout::Stereo => Ok(Self::Stereo),
-            unsupported @ ChannelLayout::Discrete { .. } => Err(unsupported.clone()),
+impl From<PhysicalChannels> for PreparedChannelLayout {
+    fn from(channels: PhysicalChannels) -> Self {
+        match channels {
+            PhysicalChannels::Mono { .. } => Self::Mono,
+            PhysicalChannels::Stereo { .. } => Self::Stereo,
         }
     }
 }
@@ -544,169 +370,6 @@ struct StagedGraph {
     generation: GraphGeneration,
 }
 
-/// Reasons a model cannot become a prepared graph.
-#[derive(Clone, Debug, Error, PartialEq)]
-pub enum PrepareError {
-    /// The session exceeded the graph's rack bound.
-    #[error("session has {found} racks; prepared graphs support at most {capacity}")]
-    TooManyRacks {
-        /// Racks present in the input.
-        found: usize,
-        /// Maximum number of racks supported by the graph.
-        capacity: usize,
-    },
-    /// A rack exceeded the graph's slot bound.
-    #[error("rack at index {rack_index} has {found} slots; maximum is {capacity}")]
-    TooManySlots {
-        /// Rack position in the session.
-        rack_index: usize,
-        /// Slots present in the input.
-        found: usize,
-        /// Maximum number of slots supported by the graph.
-        capacity: usize,
-    },
-    /// The platform-neutral model itself is invalid.
-    #[error("invalid session model: {0}")]
-    InvalidSession(ValidationError),
-    /// The graph executor does not implement the requested rack topology.
-    #[error("rack at index {rack_index} requests unsupported topology {topology:?}")]
-    UnsupportedTopology {
-        /// Rack position in the session.
-        rack_index: usize,
-        /// Requested topology.
-        topology: RackTopology,
-    },
-    /// The graph executor does not implement the requested channel layout.
-    #[error("rack at index {rack_index} uses unsupported channel layout {layout:?}")]
-    UnsupportedChannelLayout {
-        /// Rack position in the session.
-        rack_index: usize,
-        /// Unsupported layout.
-        layout: ChannelLayout,
-    },
-    /// Rack source and endpoint do not share a supported layout.
-    #[error(
-        "rack at index {rack_index} connects {source_layout:?} source channels to {endpoint_layout:?} endpoint channels"
-    )]
-    MismatchedChannelLayouts {
-        /// Rack position in the session.
-        rack_index: usize,
-        /// Prepared source layout.
-        source_layout: PreparedChannelLayout,
-        /// Prepared endpoint layout.
-        endpoint_layout: PreparedChannelLayout,
-    },
-}
-
-/// Fixed-capacity dry delay used when a failed rack falls back to delayed input.
-///
-/// Storage is owned by the caller. This type only advances indexes and copies samples; it
-/// never allocates.
-#[derive(Debug)]
-pub struct DryDelayLine<'a> {
-    storage: &'a mut [f32],
-    channels: usize,
-    write_frame: usize,
-    delay_frames: usize,
-    capacity_frames: usize,
-}
-
-impl<'a> DryDelayLine<'a> {
-    /// Borrows preallocated interleaved storage for a fixed delay.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DryDelayError`] when the geometry cannot represent the delay.
-    pub fn new(
-        storage: &'a mut [f32],
-        channels: usize,
-        delay_frames: usize,
-    ) -> Result<Self, DryDelayError> {
-        if channels == 0 {
-            return Err(DryDelayError::ZeroChannels);
-        }
-        let capacity_frames = storage.len() / channels;
-        if capacity_frames == 0 {
-            return Err(DryDelayError::EmptyStorage);
-        }
-        if delay_frames >= capacity_frames {
-            return Err(DryDelayError::DelayExceedsCapacity {
-                delay_frames,
-                capacity_frames,
-            });
-        }
-        storage.fill(0.0);
-        Ok(Self {
-            storage,
-            channels,
-            write_frame: 0,
-            delay_frames,
-            capacity_frames,
-        })
-    }
-
-    /// Writes `input` and reads the delayed frames into `output`.
-    ///
-    /// `input` and `output` must contain `frames * channels` interleaved samples.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DryDelayError::BufferLength`] when either slice length is wrong.
-    pub fn process_interleaved(
-        &mut self,
-        input: &[f32],
-        output: &mut [f32],
-        frames: usize,
-    ) -> Result<(), DryDelayError> {
-        let samples = frames
-            .checked_mul(self.channels)
-            .ok_or(DryDelayError::BufferLength)?;
-        if input.len() != samples || output.len() != samples {
-            return Err(DryDelayError::BufferLength);
-        }
-        for frame in 0..frames {
-            let read_frame = self
-                .write_frame
-                .wrapping_add(self.capacity_frames - self.delay_frames)
-                % self.capacity_frames;
-            for channel in 0..self.channels {
-                let input_index = frame * self.channels + channel;
-                let write_index = self.write_frame * self.channels + channel;
-                let read_index = read_frame * self.channels + channel;
-                output[input_index] = self.storage[read_index];
-                self.storage[write_index] = input[input_index];
-            }
-            self.write_frame += 1;
-            if self.write_frame == self.capacity_frames {
-                self.write_frame = 0;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Errors constructing or running a [`DryDelayLine`].
-#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
-pub enum DryDelayError {
-    /// Channel count must be nonzero.
-    #[error("dry delay requires a nonzero channel count")]
-    ZeroChannels,
-    /// Storage must hold at least one frame.
-    #[error("dry delay storage is empty")]
-    EmptyStorage,
-    /// Delay must be strictly less than storage capacity.
-    #[error("delay of {delay_frames} frames exceeds storage capacity {capacity_frames}")]
-    DelayExceedsCapacity {
-        /// Requested delay.
-        delay_frames: usize,
-        /// Available frames in storage.
-        capacity_frames: usize,
-    },
-    /// Input/output slice length does not match frames × channels.
-    #[error("dry delay buffer length does not match frames and channels")]
-    BufferLength,
-}
-
 /// Per-rack decision produced while driving gates for one audio block.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RackBlockAction {
@@ -791,7 +454,6 @@ impl FallbackAudio {
     pub const fn for_reason(reason: FallbackReason, dry_delay_available: bool) -> Self {
         match reason {
             FallbackReason::DeadlineMiss
-            | FallbackReason::WorkerExited
             | FallbackReason::MalformedCompletion
             | FallbackReason::StaleCompletion
             | FallbackReason::InvalidProtocolState
@@ -805,38 +467,26 @@ impl FallbackAudio {
 }
 
 #[cfg(test)]
-mod dry_delay_tests {
+mod tests {
     use super::{
-        DryDelayError, DryDelayLine, FallbackAudio, FallbackReason, GateOutcome, LiveBlockPlanner,
+        FallbackAudio, FallbackReason, GateOutcome, GraphArena, LiveBlockPlanner, PreparedGraph,
         RackBlockAction,
     };
 
     #[test]
-    fn delayed_dry_reads_prior_input() {
-        let mut storage = [0.0_f32; 8];
-        let mut delay = DryDelayLine::new(&mut storage, 2, 1).unwrap();
-        let input = [0.5, -0.5, 1.0, -1.0];
-        let mut output = [0.0; 4];
-        delay
-            .process_interleaved(&input[..2], &mut output[..2], 1)
-            .unwrap();
-        assert_eq!(&output[..2], &[0.0, 0.0]);
-        delay
-            .process_interleaved(&input[2..], &mut output[2..], 1)
-            .unwrap();
-        assert_eq!(&output[2..], &[0.5, -0.5]);
-    }
+    fn audio_thread_acknowledges_only_block_boundary_swaps() {
+        let mut arena = GraphArena::new(PreparedGraph::empty());
+        let request = arena.stage(PreparedGraph::empty());
 
-    #[test]
-    fn rejects_delay_equal_to_capacity() {
-        let mut storage = [0.0_f32; 4];
+        let first_block = arena.activate_audio_thread().activate_block();
         assert_eq!(
-            DryDelayLine::new(&mut storage, 2, 2).unwrap_err(),
-            DryDelayError::DelayExceedsCapacity {
-                delay_frames: 2,
-                capacity_frames: 2
-            }
+            first_block.acknowledgement().unwrap().generation,
+            request.generation
         );
+
+        let second_block = arena.activate_audio_thread().activate_block();
+        assert!(second_block.acknowledgement().is_none());
+        assert_eq!(second_block.active_generation(), request.generation);
     }
 
     #[test]

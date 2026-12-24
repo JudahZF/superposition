@@ -39,14 +39,13 @@ fn completed(telemetry: &ProductTelemetry, rack: usize) -> u64 {
 }
 
 #[test]
-#[ignore = "starts BlackHole audio; explicit SUPERPOSITION_LIVE_TOPOLOGY_CHECK=1 required"]
+#[ignore = "starts BlackHole audio; needs SUPERPOSITION_LIVE_TOPOLOGY_SESSION"]
 #[allow(
     clippy::too_many_lines,
     reason = "one live run covers add, remove, and rebuild in order"
 )]
 fn rack_edits_keep_other_racks_playing() {
     const FRAMES: u32 = 128;
-    assert_eq!(required_env("SUPERPOSITION_LIVE_TOPOLOGY_CHECK"), "1");
     let source = PathBuf::from(required_env("SUPERPOSITION_LIVE_TOPOLOGY_SESSION"));
     let helpers = PathBuf::from(required_env("SUPERPOSITION_HELPERS_DIR"));
     assert!(helpers.is_absolute() && helpers.is_dir());
@@ -113,8 +112,7 @@ fn rack_edits_keep_other_racks_playing() {
     let telemetry = prepared.renderer.telemetry();
     let mut control = prepared.control;
     let _mapping_publisher = prepared.mapping_publisher;
-    let mut endpoint =
-        PlatformAudioEndpoint::with_renderer(prepared.renderer).allow_device_reconfiguration();
+    let mut endpoint = PlatformAudioEndpoint::with_renderer(prepared.renderer);
     endpoint
         .start_route(AudioRouteConfig {
             input: Some(device.info.id.clone()),

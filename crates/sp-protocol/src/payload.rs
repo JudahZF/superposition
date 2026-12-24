@@ -7,20 +7,17 @@
 )]
 //! Typed bounded payload codecs for [`crate::control::ControlRequest`] and responses.
 //!
-//! `PreloadPlugin` and `LoadPlugin` use [`PluginSlotConfiguration`]; `RebuildRack` uses
-//! [`RackTopology`]; `ReorderRack` uses [`SlotOrder`]; both bypass operations use [`Bypass`];
-//! metadata/read/gesture use [`ParameterId`], write uses [`ParameterWrite`]; restore uses
-//! [`StateRestore`]; latency/restart/health use their matching report records; editor open may
-//! carry an [`EditorPosition`], resize uses [`EditorGeometry`], and preview polls use
-//! [`EditorPreviewRequest`] and [`EditorPreviewDescriptor`]; `Rechain` uses [`ChainTarget`].
+//! `LoadPlugin` uses [`PluginSlotConfiguration`]; `RebuildRack` uses [`RackTopology`];
+//! `ReorderRack` uses [`SlotOrder`]; `SetSlotBypass` uses [`Bypass`]; metadata and read use
+//! [`ParameterId`], write uses [`ParameterWrite`]; editor open may carry an [`EditorPosition`],
+//! resize uses [`EditorGeometry`], and preview polls use [`EditorPreviewRequest`] and
+//! [`EditorPreviewDescriptor`]; `Rechain` uses [`ChainTarget`].
 //! Every decoder validates all lengths and ranges before allocating.
 
 use crate::control::{
     CONTROL_SLOT_COUNT, ControlProtocolError, MAX_CONTROL_STATE_BYTES, MAX_PLUGIN_REFERENCE_BYTES,
-    SlotIdentity,
 };
 
-pub const MAX_STATE_CHUNK_BYTES: usize = (MAX_CONTROL_STATE_BYTES - 8) / 2;
 /// The largest state chunk: one control frame each way, so a 32 MiB stream takes 33 round
 /// trips through the worker's loading thread rather than 128.
 pub const MAX_STATE_TRANSFER_CHUNK_BYTES: usize = 1_000 * 1024;
@@ -328,46 +325,6 @@ impl ControlPayloadCodec for ParameterMetadata {
     }
 }
 
-/// The current normalized value for one parameter.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ReadParameter {
-    pub id: ParameterId,
-    pub normalized: f64,
-}
-impl ControlPayloadCodec for ReadParameter {
-    fn encode(&self) -> Result<Vec<u8>, ControlProtocolError> {
-        ParameterWrite {
-            id: self.id,
-            normalized: self.normalized,
-        }
-        .encode()
-    }
-    fn decode(bytes: &[u8]) -> Result<Self, ControlProtocolError> {
-        let value = ParameterWrite::decode(bytes)?;
-        Ok(Self {
-            id: value.id,
-            normalized: value.normalized,
-        })
-    }
-}
-
-/// A parameter gesture identifier used for begin/end requests and plug-in-originated output.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ParameterGesture {
-    pub id: ParameterId,
-}
-impl ControlPayloadCodec for ParameterGesture {
-    fn encode(&self) -> Result<Vec<u8>, ControlProtocolError> {
-        self.id.encode()
-    }
-    fn decode(bytes: &[u8]) -> Result<Self, ControlProtocolError> {
-        Ok(Self {
-            id: ParameterId::decode(bytes)?,
-        })
-    }
-}
-pub type BeginParameterGesture = ParameterGesture;
-pub type EndParameterGesture = ParameterGesture;
 impl ControlPayloadCodec for ParameterWrite {
     fn encode(&self) -> Result<Vec<u8>, ControlProtocolError> {
         if !self.normalized.is_finite() || !(0.0..=1.0).contains(&self.normalized) {
@@ -478,38 +435,6 @@ impl ControlPayloadCodec for ParameterValues {
 pub struct StateRestore {
     pub component: Vec<u8>,
     pub controller: Vec<u8>,
-}
-impl ControlPayloadCodec for StateRestore {
-    fn encode(&self) -> Result<Vec<u8>, ControlProtocolError> {
-        if self.component.len() > MAX_STATE_CHUNK_BYTES
-            || self.controller.len() > MAX_STATE_CHUNK_BYTES
-        {
-            return Err(ControlProtocolError::InvalidPayload);
-        }
-        let mut out = Vec::with_capacity(8 + self.component.len() + self.controller.len());
-        put32(&mut out, self.component.len() as u32);
-        put32(&mut out, self.controller.len() as u32);
-        out.extend_from_slice(&self.component);
-        out.extend_from_slice(&self.controller);
-        Ok(out)
-    }
-    fn decode(bytes: &[u8]) -> Result<Self, ControlProtocolError> {
-        if bytes.len() < 8 {
-            return Err(ControlProtocolError::InvalidPayload);
-        }
-        let component = at32(bytes, 0) as usize;
-        let controller = at32(bytes, 4) as usize;
-        if component > MAX_STATE_CHUNK_BYTES
-            || controller > MAX_STATE_CHUNK_BYTES
-            || 8 + component + controller != bytes.len()
-        {
-            return Err(ControlProtocolError::InvalidPayload);
-        }
-        Ok(Self {
-            component: bytes[8..8 + component].to_vec(),
-            controller: bytes[8 + component..].to_vec(),
-        })
-    }
 }
 
 /// The transfer identifier and bounded lengths returned by either begin operation.
@@ -684,46 +609,6 @@ fn validate_chunk(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LatencyReport {
-    pub samples: u64,
-}
-impl ControlPayloadCodec for LatencyReport {
-    fn encode(&self) -> Result<Vec<u8>, ControlProtocolError> {
-        Ok(self.samples.to_le_bytes().to_vec())
-    }
-    fn decode(bytes: &[u8]) -> Result<Self, ControlProtocolError> {
-        if bytes.len() == 8 {
-            Ok(Self {
-                samples: at64(bytes, 0),
-            })
-        } else {
-            Err(ControlProtocolError::InvalidPayload)
-        }
-    }
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RestartReport {
-    pub requested: bool,
-    pub reason: u32,
-}
-impl ControlPayloadCodec for RestartReport {
-    fn encode(&self) -> Result<Vec<u8>, ControlProtocolError> {
-        let mut out = vec![u8::from(self.requested)];
-        put32(&mut out, self.reason);
-        Ok(out)
-    }
-    fn decode(bytes: &[u8]) -> Result<Self, ControlProtocolError> {
-        if bytes.len() != 5 || bytes[0] > 1 {
-            Err(ControlProtocolError::InvalidPayload)
-        } else {
-            Ok(Self {
-                requested: bytes[0] == 1,
-                reason: at32(bytes, 1),
-            })
-        }
-    }
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EditorGeometry {
     pub width: u32,
     pub height: u32,
@@ -843,38 +728,6 @@ impl ControlPayloadCodec for EditorPreviewDescriptor {
             transfer_id: (transfer_id != 0).then_some(transfer_id),
         };
         value.encode().map(|_| value)
-    }
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct HealthReport {
-    pub online: bool,
-    pub current_slot: Option<SlotIdentity>,
-    pub latency_samples: u32,
-    pub restart_requested: bool,
-}
-impl ControlPayloadCodec for HealthReport {
-    fn encode(&self) -> Result<Vec<u8>, ControlProtocolError> {
-        let mut out = vec![u8::from(self.online)];
-        out.extend_from_slice(&self.current_slot.map_or(0, SlotIdentity::get).to_le_bytes());
-        put32(&mut out, self.latency_samples);
-        out.push(u8::from(self.restart_requested));
-        Ok(out)
-    }
-    fn decode(bytes: &[u8]) -> Result<Self, ControlProtocolError> {
-        if bytes.len() != 14 || bytes[0] > 1 || bytes[13] > 1 {
-            return Err(ControlProtocolError::InvalidPayload);
-        }
-        let raw = at64(bytes, 1);
-        Ok(Self {
-            online: bytes[0] == 1,
-            current_slot: if raw == 0 {
-                None
-            } else {
-                Some(SlotIdentity::new(raw)?)
-            },
-            latency_samples: at32(bytes, 9),
-            restart_requested: bytes[13] == 1,
-        })
     }
 }
 

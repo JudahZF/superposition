@@ -30,10 +30,10 @@ use quanta_audio_io::{
 use sp_audio_io::{
     AudioDeviceCapabilities, AudioDeviceId, AudioDeviceInfo, AudioEndpoint, AudioEndpointEvent,
     AudioFormat, AudioFormatError, AudioRouteConfig, BlockFrames, CallbackTelemetry,
-    InterleavedStereoF32, MultiChannelDuplexF32, MultiChannelDuplexRenderer, OutputRenderer,
-    PRODUCT_SAMPLE_RATES_HZ, ProductRenderer, RenderDisposition, StoppedRecoveryAccess,
+    MultiChannelDuplexF32, MultiChannelDuplexRenderer, PRODUCT_SAMPLE_RATES_HZ, ProductRenderer,
+    RenderDisposition, StoppedRecoveryAccess,
 };
-use sp_engine::{PreparedGraph, RealtimeRackMixer};
+use sp_engine::PreparedGraph;
 
 use telemetry::{BlockOutcome, TelemetryCell};
 
@@ -132,8 +132,6 @@ struct ProductCallback {
     frames: BlockFrames,
     input_channels: u16,
     output_channels: u16,
-    /// `start` drives the stereo [`OutputRenderer`] path; routes drive the duplex path.
-    stereo_output: bool,
     input: Box<[f32]>,
     output: Box<[f32]>,
     telemetry: Arc<TelemetryCell>,
@@ -146,7 +144,6 @@ impl ProductCallback {
         frames: BlockFrames,
         input_channels: u16,
         output_channels: u16,
-        stereo_output: bool,
         telemetry: Arc<TelemetryCell>,
     ) -> Self {
         let frame_count = frames.as_u32() as usize;
@@ -156,7 +153,6 @@ impl ProductCallback {
             frames,
             input_channels,
             output_channels,
-            stereo_output,
             input: vec![0.0; frame_count * usize::from(input_channels)].into_boxed_slice(),
             output: vec![0.0; frame_count * usize::from(output_channels)].into_boxed_slice(),
             telemetry,
@@ -190,22 +186,15 @@ impl ProductCallback {
         let Some(renderer) = self.renderer.as_deref_mut() else {
             return BlockOutcome::Silenced;
         };
-        let disposition = if self.stereo_output {
-            match InterleavedStereoF32::new(&mut self.output, self.frames) {
-                Ok(output) => OutputRenderer::render(renderer, output),
-                Err(_) => return BlockOutcome::InvalidBuffers,
-            }
-        } else {
-            match MultiChannelDuplexF32::new(
-                &self.input,
-                &mut self.output,
-                self.input_channels,
-                self.output_channels,
-                self.frames,
-            ) {
-                Some(duplex) => MultiChannelDuplexRenderer::render(renderer, duplex),
-                None => return BlockOutcome::InvalidBuffers,
-            }
+        let disposition = match MultiChannelDuplexF32::new(
+            &self.input,
+            &mut self.output,
+            self.input_channels,
+            self.output_channels,
+            self.frames,
+        ) {
+            Some(duplex) => MultiChannelDuplexRenderer::render(renderer, duplex),
+            None => return BlockOutcome::InvalidBuffers,
         };
         if disposition == RenderDisposition::Silence {
             return BlockOutcome::Silenced;
@@ -266,7 +255,6 @@ pub struct LinuxAudioEndpoint {
     pending_renderer: Option<Box<ProductRenderer>>,
     stream: Option<ActiveStream>,
     active_format: Option<AudioFormat>,
-    selected_route: Option<AudioRouteConfig>,
     retirement_failed: bool,
 }
 
@@ -284,22 +272,8 @@ impl LinuxAudioEndpoint {
             pending_renderer: Some(Box::new(renderer)),
             stream: None,
             active_format: None,
-            selected_route: None,
             retirement_failed: false,
         }
-    }
-
-    /// Accepted for API parity with macOS. The JACK server owns its rate and quantum, so this
-    /// endpoint never reconfigures it; set the `PipeWire` quantum to the product block size.
-    #[must_use]
-    pub const fn allow_device_reconfiguration(self) -> Self {
-        self
-    }
-
-    /// Returns the explicitly selected route while the endpoint is running.
-    #[must_use]
-    pub fn selected_route(&self) -> Option<&AudioRouteConfig> {
-        self.selected_route.as_ref()
     }
 
     /// Whether callback retirement could not be proven and this endpoint must be replaced.
@@ -336,28 +310,7 @@ impl LinuxAudioEndpoint {
         self.pending_renderer.take()
     }
 
-    /// Configures the pending mixer while the endpoint is stopped.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the stream is already running.
-    pub fn with_pending_mixer_mut<R>(
-        &mut self,
-        configure: impl FnOnce(&mut RealtimeRackMixer) -> R,
-    ) -> Result<R, BoxError> {
-        let renderer = self
-            .pending_renderer
-            .as_mut()
-            .ok_or("audio endpoint is running; stop before configuring the mixer")?;
-        Ok(configure(renderer.mixer_mut()))
-    }
-
-    fn open(
-        &mut self,
-        route: AudioRouteConfig,
-        input_channels: u16,
-        stereo_output: bool,
-    ) -> Result<(), BoxError> {
+    fn open(&mut self, route: AudioRouteConfig, input_channels: u16) -> Result<(), BoxError> {
         let format = route.format;
         let frames = BlockFrames::from_u32(format.max_frames_per_callback).ok_or(
             AudioFormatError::UnsupportedProductFrames {
@@ -384,7 +337,6 @@ impl LinuxAudioEndpoint {
             frames,
             input_channels,
             format.channel_count,
-            stereo_output,
             Arc::clone(&telemetry),
         );
         let config = StreamConfig {
@@ -413,12 +365,11 @@ impl LinuxAudioEndpoint {
             counters,
             returned,
             telemetry,
-            device: route.output.clone(),
+            device: route.output,
             reported_invalid_frames: 0,
             reported_failure: false,
         });
         self.active_format = Some(format);
-        self.selected_route = Some(route);
         Ok(())
     }
 
@@ -492,22 +443,6 @@ fn validate_product_format(format: AudioFormat) -> Result<AudioFormat, BoxError>
 }
 
 impl AudioEndpoint for LinuxAudioEndpoint {
-    fn enumerate_outputs(&self) -> Result<Vec<AudioDeviceInfo>, BoxError> {
-        Ok(enumerate_devices()?
-            .into_iter()
-            .filter(|device| device.capabilities.max_output_channels > 0)
-            .map(|device| device.info)
-            .collect())
-    }
-
-    fn enumerate_inputs(&self) -> Result<Vec<AudioDeviceInfo>, BoxError> {
-        Ok(enumerate_devices()?
-            .into_iter()
-            .filter(|device| device.capabilities.max_input_channels > 0)
-            .map(|device| device.info)
-            .collect())
-    }
-
     fn start_route(&mut self, route: AudioRouteConfig) -> Result<(), BoxError> {
         let format = validate_product_format(route.format)?;
         let output = device(&route.output)?;
@@ -530,7 +465,7 @@ impl AudioEndpoint for LinuxAudioEndpoint {
                 usize::from(input_channels),
                 usize::from(format.channel_count),
             )?;
-        self.open(AudioRouteConfig { format, ..route }, input_channels, false)
+        self.open(AudioRouteConfig { format, ..route }, input_channels)
     }
 
     fn poll_event(&mut self) -> Option<AudioEndpointEvent> {
@@ -560,37 +495,11 @@ impl AudioEndpoint for LinuxAudioEndpoint {
         None
     }
 
-    fn start(&mut self, format: AudioFormat) -> Result<(), BoxError> {
-        let format = validate_product_format(format)?;
-        if !format.is_product_format() {
-            return Err(Box::new(AudioFormatError::UnsupportedProductFrames {
-                frames: format.max_frames_per_callback,
-            }));
-        }
-        let output = enumerate_devices()?
-            .into_iter()
-            .find(|device| device.capabilities.max_output_channels >= format.channel_count)
-            .ok_or("no running JACK server has stereo playback ports")?;
-        self.stop()?;
-        self.open(
-            AudioRouteConfig {
-                input: None,
-                output: output.info.id,
-                format,
-            },
-            0,
-            true,
-        )?;
-        self.selected_route = None;
-        Ok(())
-    }
-
     fn stop(&mut self) -> Result<(), BoxError> {
         if self.retirement_failed {
             return Err("native audio cleanup failed; this endpoint cannot be reused".into());
         }
         self.active_format = None;
-        self.selected_route = None;
         let Some(mut active) = self.stream.take() else {
             return Ok(());
         };
@@ -611,7 +520,10 @@ impl AudioEndpoint for LinuxAudioEndpoint {
 mod tests {
     use std::sync::Arc;
 
-    use sp_audio_io::{AudioEndpoint, AudioFormat, BlockFrames, ProductRenderer};
+    use sp_audio_io::{
+        AudioDeviceId, AudioEndpoint, AudioFormat, AudioFormatError, AudioRouteConfig, BlockFrames,
+        ProductRenderer,
+    };
     use sp_engine::PreparedGraph;
 
     use super::{LinuxAudioEndpoint, ProductCallback, RendererReturn, TelemetryCell};
@@ -627,7 +539,6 @@ mod tests {
             BlockFrames::Frames64,
             2,
             2,
-            false,
             Arc::new(TelemetryCell::default()),
         );
         drop(callback);
@@ -648,7 +559,13 @@ mod tests {
                 ..AudioFormat::product_stereo(64).unwrap()
             },
         ] {
-            assert!(endpoint.start(format).is_err());
+            let route = AudioRouteConfig {
+                input: None,
+                output: AudioDeviceId::new("jack:none"),
+                format,
+            };
+            let error = endpoint.start_route(route).unwrap_err();
+            assert!(error.is::<AudioFormatError>(), "{error}");
             assert!(endpoint.active_format().is_none());
             assert!(!endpoint.is_faulted());
         }

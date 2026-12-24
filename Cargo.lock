@@ -4487,12 +4487,9 @@ name = "sp-audio-io-macos"
 version = "0.1.0"
 dependencies = [
  "cc",
- "rtrb 0.3.5",
  "sp-audio-io",
  "sp-engine",
  "sp-midi",
- "sp-model",
- "sp-shared-memory",
  "sp-shared-memory-os",
 ]
 
@@ -4518,9 +4515,7 @@ name = "sp-engine"
 version = "0.1.0"
 dependencies = [
  "sp-model",
- "sp-protocol",
  "sp-rack-lane",
- "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -4546,7 +4541,6 @@ version = "0.1.0"
 dependencies = [
  "midir",
  "rtrb 0.3.5",
- "sp-model",
 ]
 
 [[package]]

@@ -1,14 +1,12 @@
 //! macOS product audio endpoint over the direct AUHAL streams in this crate.
 
 use sp_audio_io::{
-    AudioDeviceInfo, AudioEndpoint, AudioEndpointEvent, AudioFormat, AudioFormatError,
-    AudioRouteConfig, BlockFrames, CallbackTelemetry, ProductRenderer, StoppedRecoveryAccess,
+    AudioEndpoint, AudioEndpointEvent, AudioFormat, AudioFormatError, AudioRouteConfig,
+    CallbackTelemetry, ProductRenderer, StoppedRecoveryAccess,
 };
-use sp_engine::{PreparedGraph, RealtimeRackMixer};
+use sp_engine::PreparedGraph;
 
-use crate::{
-    ActiveMultiChannelDuplex, ActiveOutput, CoreAudioError, OutputConfig, enumerate_devices,
-};
+use crate::{ActiveMultiChannelDuplex, CoreAudioError, enumerate_devices};
 
 /// The AUHAL streams run at 48 kHz only.
 const PRODUCT_SAMPLE_RATE: u32 = 48_000;
@@ -16,12 +14,12 @@ const PRODUCT_SAMPLE_RATE: u32 = 48_000;
 /// macOS product audio endpoint: 48 kHz, 1–64 physical output channels.
 pub struct MacOsAudioEndpoint {
     pending_renderer: Option<Box<ProductRenderer>>,
-    output: Option<ActiveOutput<ProductRenderer>>,
+    /// The fake stream of the retirement tests.
+    #[cfg(test)]
+    output: Option<crate::ActiveOutput<ProductRenderer>>,
     duplex: Option<ActiveMultiChannelDuplex<ProductRenderer>>,
     active_format: Option<AudioFormat>,
-    selected_route: Option<AudioRouteConfig>,
     retirement_failed: bool,
-    allow_device_reconfiguration: bool,
 }
 
 impl MacOsAudioEndpoint {
@@ -36,26 +34,12 @@ impl MacOsAudioEndpoint {
     pub fn with_renderer(renderer: ProductRenderer) -> Self {
         Self {
             pending_renderer: Some(Box::new(renderer)),
+            #[cfg(test)]
             output: None,
             duplex: None,
             active_format: None,
-            selected_route: None,
             retirement_failed: false,
-            allow_device_reconfiguration: false,
         }
-    }
-
-    /// Permits requesting the fixed product sample rate / buffer size on the device.
-    #[must_use]
-    pub const fn allow_device_reconfiguration(mut self) -> Self {
-        self.allow_device_reconfiguration = true;
-        self
-    }
-
-    /// Returns the explicitly selected duplex route while the endpoint is running.
-    #[must_use]
-    pub fn selected_route(&self) -> Option<&AudioRouteConfig> {
-        self.selected_route.as_ref()
     }
 
     /// Whether native cleanup failed and this endpoint must be replaced.
@@ -74,7 +58,7 @@ impl MacOsAudioEndpoint {
     /// Returns `None` while audio is active or native cleanup is uncertain. This never renders
     /// a block, starts a device, or discards the retained graph and control receiver.
     pub fn service_stopped_recoveries(&mut self) -> Option<StoppedRecoveryAccess<'_>> {
-        if self.retirement_failed || self.output.is_some() || self.duplex.is_some() {
+        if self.retirement_failed || self.duplex.is_some() {
             return None;
         }
         Some(self.pending_renderer.as_mut()?.stopped_recovery_access())
@@ -86,23 +70,6 @@ impl MacOsAudioEndpoint {
         self.duplex
             .as_ref()
             .map(ActiveMultiChannelDuplex::telemetry)
-            .or_else(|| self.output.as_ref().map(ActiveOutput::telemetry))
-    }
-
-    /// Configures the pending mixer while the endpoint is stopped.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the stream is already running.
-    pub fn with_pending_mixer_mut<R>(
-        &mut self,
-        configure: impl FnOnce(&mut RealtimeRackMixer) -> R,
-    ) -> Result<R, Box<dyn std::error::Error + Send + Sync>> {
-        let renderer = self
-            .pending_renderer
-            .as_mut()
-            .ok_or("audio endpoint is running; stop before configuring the mixer")?;
-        Ok(configure(renderer.mixer_mut()))
     }
 }
 
@@ -113,28 +80,6 @@ impl Default for MacOsAudioEndpoint {
 }
 
 impl AudioEndpoint for MacOsAudioEndpoint {
-    fn enumerate_outputs(
-        &self,
-    ) -> Result<Vec<AudioDeviceInfo>, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(enumerate_devices()?
-            .into_iter()
-            .filter_map(|device| {
-                (device.capabilities.max_output_channels > 0).then_some(device.info)
-            })
-            .collect())
-    }
-
-    fn enumerate_inputs(
-        &self,
-    ) -> Result<Vec<AudioDeviceInfo>, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(enumerate_devices()?
-            .into_iter()
-            .filter_map(|device| {
-                (device.capabilities.max_input_channels > 0).then_some(device.info)
-            })
-            .collect())
-    }
-
     fn start_route(
         &mut self,
         route: AudioRouteConfig,
@@ -196,11 +141,8 @@ impl AudioEndpoint for MacOsAudioEndpoint {
             .pending_renderer
             .take()
             .expect("pending renderer validated");
-        let duplex = match ActiveMultiChannelDuplex::start_boxed(
-            route.clone(),
-            renderer,
-            self.allow_device_reconfiguration,
-        ) {
+        // The device takes the product sample rate and buffer size.
+        let duplex = match ActiveMultiChannelDuplex::start_boxed(route, renderer, true) {
             Ok(duplex) => duplex,
             Err((error, renderer)) => {
                 self.retirement_failed = renderer.is_none();
@@ -209,7 +151,6 @@ impl AudioEndpoint for MacOsAudioEndpoint {
             }
         };
         self.active_format = Some(format);
-        self.selected_route = Some(route);
         self.duplex = Some(duplex);
         Ok(())
     }
@@ -220,59 +161,11 @@ impl AudioEndpoint for MacOsAudioEndpoint {
             .and_then(ActiveMultiChannelDuplex::poll_event)
     }
 
-    fn start(
-        &mut self,
-        format: AudioFormat,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let format = format
-            .validate()
-            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?;
-        // The AUHAL streams run at 48 kHz only; 96 kHz sessions are Linux/Tunnel first.
-        if !format.is_product_format() || format.sample_rate_hz != PRODUCT_SAMPLE_RATE {
-            return Err(Box::new(AudioFormatError::UnsupportedProductFrames {
-                frames: format.max_frames_per_callback,
-            }));
-        }
-        if self.output.is_some() || self.duplex.is_some() {
-            self.stop()?;
-        }
-        let frames = match format.max_frames_per_callback {
-            32 => BlockFrames::Frames32,
-            64 => BlockFrames::Frames64,
-            128 => BlockFrames::Frames128,
-            256 => BlockFrames::Frames256,
-            other => {
-                return Err(Box::new(AudioFormatError::UnsupportedProductFrames {
-                    frames: other,
-                }));
-            }
-        };
-        let mut config = OutputConfig::new(frames);
-        if self.allow_device_reconfiguration {
-            config = config.allow_device_reconfiguration();
-        }
-        let renderer = self.pending_renderer.take().ok_or(
-            "audio renderer could not be safely recovered; rebuild the endpoint before starting",
-        )?;
-        let output = match ActiveOutput::start_boxed(config, renderer) {
-            Ok(output) => output,
-            Err((error, renderer)) => {
-                self.retirement_failed = renderer.is_none();
-                self.pending_renderer = renderer;
-                return Err(core_audio_box(error));
-            }
-        };
-        self.output = Some(output);
-        self.active_format = Some(format);
-        Ok(())
-    }
-
     fn stop(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if self.retirement_failed {
             return Err("native audio cleanup failed; this endpoint cannot be reused".into());
         }
         self.active_format = None;
-        self.selected_route = None;
         if let Some(mut duplex) = self.duplex.take() {
             match duplex.stop_and_take_renderer() {
                 Ok(renderer) => self.pending_renderer = renderer,
@@ -282,6 +175,7 @@ impl AudioEndpoint for MacOsAudioEndpoint {
                 }
             }
         }
+        #[cfg(test)]
         if let Some(mut output) = self.output.take() {
             match output.stop_and_take_renderer() {
                 Ok(renderer) => self.pending_renderer = renderer,
@@ -305,10 +199,21 @@ fn core_audio_box(error: CoreAudioError) -> Box<dyn std::error::Error + Send + S
 
 #[cfg(test)]
 mod tests {
-    use sp_audio_io::{AudioEndpoint, AudioFormat, ProductControl, ProductRenderer};
+    use sp_audio_io::{
+        AudioDeviceId, AudioEndpoint, AudioFormat, AudioRouteConfig, ProductControl,
+        ProductRenderer,
+    };
     use sp_engine::PreparedGraph;
 
     use super::MacOsAudioEndpoint;
+
+    fn route(format: AudioFormat) -> AudioRouteConfig {
+        AudioRouteConfig {
+            input: None,
+            output: AudioDeviceId::new("coreaudio:none"),
+            format,
+        }
+    }
 
     #[test]
     fn endpoint_stop_preserves_renderer_state_and_control_channel() {
@@ -358,7 +263,7 @@ mod tests {
             0.4_f32.to_bits()
         );
         // The retained renderer still owns the control receiver.
-        assert!(control.set_rack_gain(0, 0.8));
+        assert!(control.set_rack_controls(0, 0.8, false, false));
         endpoint
             .stop()
             .expect("repeated stop preserves pending renderer");
@@ -390,19 +295,18 @@ mod tests {
         assert!(endpoint.stop().is_err());
         assert!(
             endpoint
-                .start(AudioFormat::product_stereo(64).unwrap())
+                .start_route(route(AudioFormat::product_stereo(64).unwrap()))
                 .is_err()
         );
     }
 
     #[test]
-    fn enumerates_stereo_capable_outputs() {
-        let endpoint = MacOsAudioEndpoint::new();
-        // The device list depends on the host hardware, so only the stereo-output filter
-        // contract is asserted: enumeration succeeds and every entry is identifiable.
-        let devices = endpoint.enumerate_outputs().expect("enumerate");
+    fn enumerates_devices() {
+        // The device list depends on the host hardware, so only this is asserted:
+        // enumeration succeeds and every entry is identifiable.
+        let devices = crate::enumerate_devices().expect("enumerate");
         for device in devices {
-            assert!(!device.name.is_empty());
+            assert!(!device.info.name.is_empty());
         }
     }
 
@@ -410,11 +314,11 @@ mod tests {
     fn rejects_non_product_format_without_starting_device() {
         let mut endpoint = MacOsAudioEndpoint::new();
         let error = endpoint
-            .start(AudioFormat {
+            .start_route(route(AudioFormat {
                 sample_rate_hz: 44_100,
                 channel_count: 2,
                 max_frames_per_callback: 128,
-            })
+            }))
             .expect_err("must reject");
         assert!(!error.to_string().is_empty());
         assert!(endpoint.active_format().is_none());

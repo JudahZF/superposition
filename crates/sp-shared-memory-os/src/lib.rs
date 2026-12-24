@@ -64,18 +64,6 @@ pub fn request_wake_supported() -> bool {
     sys::wake_supported()
 }
 
-/// Maps a POSIX bank name to the path a Wine worker opens, such as `Z:\dev\shm\sp-1-2-3`.
-///
-/// # Errors
-///
-/// Returns `InvalidInput` unless `name` is a single-component POSIX name.
-#[cfg(windows)]
-pub fn wine_host_path(name: &str) -> io::Result<String> {
-    let name = CString::new(name)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bank name contains NUL"))?;
-    sys::host_path(&name)
-}
-
 const SHARED_MEMORY_CREATE_ATTEMPTS: usize = 64;
 
 /// Conversion and sampling for the process-independent clock shared by host and workers.
@@ -699,67 +687,6 @@ pub struct MappedRackBanks {
 }
 
 impl MappedRackBanks {
-    /// Creates active and inactive mappings with distinct consecutive generations.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when generation is zero, cannot reserve a nonzero replacement
-    /// generation, or macOS cannot allocate either mapping.
-    pub fn create(active_generation: u64) -> io::Result<Self> {
-        let inactive_generation = active_generation.checked_add(1).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "active generation cannot reserve an inactive mapping",
-            )
-        })?;
-        let active = SharedMemoryRegion::create(active_generation)?;
-        let inactive = SharedMemoryRegion::create(inactive_generation)?;
-        // SAFETY: both mappings were created above and no worker has received either name.
-        unsafe { Self::from_regions(active, inactive) }
-    }
-
-    /// Adds a stable inactive mapping beside a control-plane-created active mapping.
-    ///
-    /// This is a compatibility bridge for callers that already created the worker's initial
-    /// bank. The additional mapping is still allocated before callback start.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the active generation cannot reserve a distinct nonzero backup
-    /// generation, or macOS cannot create the backup mapping.
-    pub fn with_active_region(active: SharedMemoryRegion) -> io::Result<Self> {
-        let inactive_generation = active.generation().checked_add(1).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "active generation cannot reserve an inactive mapping",
-            )
-        })?;
-        let inactive = SharedMemoryRegion::create(inactive_generation)?;
-        // SAFETY: the new inactive mapping has never been shared with a worker. The active
-        // mapping is only selected, never reinitialized by this constructor.
-        unsafe { Self::from_regions(active, inactive) }
-    }
-
-    /// Combines two already-created compatible mappings into an active/inactive pair.
-    ///
-    /// # Safety
-    ///
-    /// No worker may map or access `inactive`. The pair treats that mapping as resettable only
-    /// while its lifecycle is `Inactive`; passing a live worker mapping as inactive could race
-    /// its atomic protocol state during preparation.
-    ///
-    /// # Errors
-    ///
-    /// Returns `InvalidData` when either mapping is malformed, both have the same generation,
-    /// or they unexpectedly resolve to the same mapped address.
-    pub unsafe fn from_regions(
-        active: SharedMemoryRegion,
-        inactive: SharedMemoryRegion,
-    ) -> io::Result<Self> {
-        // SAFETY: the caller guarantees the second region is not accessed by a worker.
-        unsafe { Self::from_indexed_regions([active, inactive], 0) }
-    }
-
     /// Reconstitutes a pair in fixed bank-index order with either bank selected as active.
     ///
     /// # Safety
@@ -857,59 +784,6 @@ impl MappedRackBanks {
         }
     }
 
-    /// Returns the non-active bank's metadata and POSIX name for replacement-worker launch.
-    ///
-    /// This metadata is only a snapshot. The replacement must still be activated at a block
-    /// boundary after the worker reports ready.
-    #[must_use]
-    pub fn inactive_bank_metadata(&self) -> MappedBankMetadata {
-        self.bank_metadata(self.inactive_index())
-    }
-
-    /// Returns the inactive mapping name used by a replacement worker.
-    #[must_use]
-    pub fn inactive_bank_name(&self) -> &str {
-        self.regions[self.inactive_index()].name()
-    }
-
-    /// Resets the quiescent inactive mapping for a replacement generation.
-    ///
-    /// The inactive bank must contain only `Free` slots. This explicitly rejects abandoned,
-    /// in-flight, and unconsumed completion slots instead of reusing them.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for a non-inactive lifecycle, duplicate or zero generation, or a
-    /// non-quiescent mapping.
-    pub fn prepare_inactive(&mut self, generation: u64) -> io::Result<MappedBankMetadata> {
-        let inactive_index = self.inactive_index();
-        if self.lifecycle[inactive_index] != MappedBankLifecycle::Inactive {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "replacement bank is not inactive",
-            ));
-        }
-        if generation == 0 || generation == self.active_bank().generation() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "replacement generation must be nonzero and distinct from active",
-            ));
-        }
-        if !self.regions[inactive_index].bank().is_quiescent() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "inactive bank contains an abandoned or in-flight slot",
-            ));
-        }
-        // SAFETY: an `Inactive` mapping comes from creation or `retire_after_worker_exit`.
-        // Neither path permits a live worker to retain it before preparation.
-        unsafe {
-            self.regions[inactive_index].reset_after_worker_exit(generation)?;
-        }
-        self.lifecycle[inactive_index] = MappedBankLifecycle::Prepared;
-        Ok(self.bank_metadata(inactive_index))
-    }
-
     /// Marks an externally reset inactive mapping prepared after validating its header.
     ///
     /// # Errors
@@ -969,42 +843,6 @@ impl MappedRackBanks {
         self.active_index
             .store(inactive_index_u32, Ordering::Release);
         Ok(self.bank_metadata(active_index))
-    }
-
-    /// Retires and reinitializes a replaced bank after its old worker has exited and reaped.
-    ///
-    /// # Safety
-    ///
-    /// The old worker must be joined or reaped and every handle that could retain its mapping
-    /// must be closed. Only then is it safe to discard abandoned or in-flight state and make
-    /// the stable address available as inactive again.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for the active bank, a non-retiring lifecycle, or a zero/duplicate
-    /// next generation.
-    pub unsafe fn retire_after_worker_exit(
-        &mut self,
-        bank_index: usize,
-        next_generation: u64,
-    ) -> io::Result<MappedBankMetadata> {
-        if bank_index >= BANK_COUNT
-            || bank_index == self.active_index()
-            || self.lifecycle[bank_index] != MappedBankLifecycle::Retiring
-            || next_generation == 0
-            || next_generation == self.active_bank().generation()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "bank is not a safely retired replacement candidate",
-            ));
-        }
-        // SAFETY: upheld by this method's safety contract after lifecycle validation above.
-        unsafe {
-            self.regions[bank_index].reset_after_worker_exit(next_generation)?;
-        }
-        self.lifecycle[bank_index] = MappedBankLifecycle::Inactive;
-        Ok(self.bank_metadata(bank_index))
     }
 
     /// Marks an externally reset retired mapping inactive after validating its fresh header.
@@ -1205,6 +1043,7 @@ mod tests {
     fn editor_feedback_survives_worker_mapping_exit_until_bank_reset() {
         let mut creator = SharedMemoryRegion::create(7).expect("host mapping");
         let worker = SharedMemoryRegion::open(creator.name()).expect("worker mapping");
+        assert_eq!(worker.generation(), 7);
         worker
             .bank()
             .feedback
@@ -1369,54 +1208,6 @@ mod tests {
     }
 
     #[test]
-    fn a_second_mapping_observes_the_initialized_protocol_header() {
-        let creator = SharedMemoryRegion::create(7).unwrap();
-        let opener = SharedMemoryRegion::open(creator.name()).unwrap();
-
-        assert!(creator.bank().is_compatible());
-        assert!(opener.bank().is_compatible());
-        assert_eq!(
-            opener
-                .bank()
-                .header
-                .generation
-                .load(std::sync::atomic::Ordering::Acquire),
-            7
-        );
-    }
-
-    #[test]
-    fn mapped_pair_switches_generation_without_changing_callback_addresses() {
-        let mut banks = MappedRackBanks::create(7).unwrap();
-        let initial = banks.metadata();
-        assert_eq!(initial[0].lifecycle, MappedBankLifecycle::Active);
-        assert_eq!(initial[1].lifecycle, MappedBankLifecycle::Inactive);
-        assert_ne!(initial[0].address, initial[1].address);
-
-        let prepared = banks.prepare_inactive(11).unwrap();
-        assert_eq!(prepared.identity.index, 1);
-        assert_eq!(prepared.identity.generation, 11);
-        assert_eq!(prepared.address, initial[1].address);
-        assert_eq!(prepared.lifecycle, MappedBankLifecycle::Prepared);
-        let retiring = banks.activate_prepared().unwrap();
-        assert_eq!(retiring.identity.index, 0);
-        assert_eq!(retiring.lifecycle, MappedBankLifecycle::Retiring);
-        assert_eq!(banks.active_index(), 1);
-        assert_eq!(banks.active_bank().bank_address(), initial[1].address);
-        assert_eq!(banks.active_bank().generation(), 11);
-
-        // SAFETY: this test never launches a worker for the retired mapping.
-        let retired = unsafe {
-            banks
-                .retire_after_worker_exit(retiring.identity.index, 13)
-                .unwrap()
-        };
-        assert_eq!(retired.address, initial[0].address);
-        assert_eq!(retired.identity.generation, 13);
-        assert_eq!(retired.lifecycle, MappedBankLifecycle::Inactive);
-    }
-
-    #[test]
     fn indexed_pair_keeps_fixed_bank_order_when_second_bank_is_active() {
         let first = SharedMemoryRegion::create(7).expect("bank zero");
         let second = SharedMemoryRegion::create(11).expect("bank one");
@@ -1468,8 +1259,9 @@ mod tests {
 
     #[test]
     fn abandoned_inactive_mapping_is_never_prepared_or_reused() {
-        let mut banks = MappedRackBanks::create(7).unwrap();
-        let address = banks.bank(1).unwrap().bank_address();
+        let regions = [7, 8].map(|generation| SharedMemoryRegion::create(generation).unwrap());
+        // SAFETY: neither test mapping has a worker.
+        let mut banks = unsafe { MappedRackBanks::from_indexed_regions(regions, 0) }.unwrap();
         let request = BlockRequest {
             frame_count: 128,
             input_channel_count: 2,
@@ -1483,7 +1275,7 @@ mod tests {
             .bank_mut(1)
             .unwrap()
             .bank_mut()
-            .request_block(0, request)
+            .request_timed_block_at(0, request, 1, 0)
             .unwrap();
         banks
             .bank(1)
@@ -1494,10 +1286,11 @@ mod tests {
             .abandon_request(ticket)
             .unwrap();
 
-        let error = banks.prepare_inactive(11).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
-        assert_eq!(banks.bank(1).unwrap().bank_address(), address);
+        // The generation is the bank's own, so only the abandoned slot can refuse it.
         assert_eq!(banks.bank(1).unwrap().generation(), 8);
+        let error = banks.acknowledge_external_prepare(1, 8).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(banks.metadata()[1].lifecycle, MappedBankLifecycle::Inactive);
     }
 
     #[test]
@@ -1517,7 +1310,7 @@ mod tests {
             .state
             .store(SlotState::Free.raw(), Ordering::Release);
         let slot = &mut creator.bank_mut().slots[0];
-        slot.publish_request(
+        slot.publish_timed_request_at(
             BlockTicket {
                 generation: 7,
                 sequence: 1,
@@ -1531,6 +1324,8 @@ mod tests {
                 flags: 0,
                 sidechain_slots: 0,
             },
+            1,
+            0,
         )
         .unwrap();
         slot.events[0].frame_offset = slot.metadata.frame_count;

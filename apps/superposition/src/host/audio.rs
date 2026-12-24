@@ -77,8 +77,7 @@ impl Host {
         route.format = AudioFormat::product(self.sample_rate_hz, self.buffer_frames)
             .map_err(|error| error.to_string())?;
         route.format.channel_count = self.device_channels(false);
-        self.audio = crate::platform_audio::PlatformAudioEndpoint::with_renderer(renderer)
-            .allow_device_reconfiguration();
+        self.audio = crate::platform_audio::PlatformAudioEndpoint::with_renderer(renderer);
         self.audio
             .start_route(route)
             .map_err(|error| format!("Audio could not start: {error}"))?;

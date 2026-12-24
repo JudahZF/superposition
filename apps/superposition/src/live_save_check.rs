@@ -19,13 +19,12 @@ fn required_env(name: &str) -> String {
 }
 
 #[test]
-#[ignore = "starts BlackHole audio; explicit SUPERPOSITION_LIVE_SAVE_CHECK=1 required"]
+#[ignore = "starts BlackHole audio; needs SUPERPOSITION_LIVE_SAVE_SESSION"]
 #[allow(
     clippy::too_many_lines,
     reason = "the endpoint must stop before final assertions"
 )]
 fn save_and_scene_capture_keep_audio_running() {
-    assert_eq!(required_env("SUPERPOSITION_LIVE_SAVE_CHECK"), "1");
     let source = PathBuf::from(required_env("SUPERPOSITION_LIVE_SAVE_SESSION"));
     let helpers = PathBuf::from(required_env("SUPERPOSITION_HELPERS_DIR"));
     assert!(helpers.is_absolute() && helpers.is_dir());
@@ -98,8 +97,7 @@ fn save_and_scene_capture_keep_audio_running() {
     let telemetry = prepared.renderer.telemetry();
     let mut control = prepared.control;
     let _mapping_publisher = prepared.mapping_publisher;
-    let mut endpoint =
-        PlatformAudioEndpoint::with_renderer(prepared.renderer).allow_device_reconfiguration();
+    let mut endpoint = PlatformAudioEndpoint::with_renderer(prepared.renderer);
     endpoint.start_route(route).expect("start BlackHole audio");
 
     // Plug-ins may request a latency-driven worker replacement right after start.

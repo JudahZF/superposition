@@ -13,17 +13,11 @@ use sp_shared_memory::{
     BlockEvent, BlockRequest, MAX_EVENTS, MAX_MIDI_EVENTS, MAX_RACKS, MidiEvent,
 };
 use sp_shared_memory_os::{
-    MappedBankMetadata, MappedRackBanks, MonotonicClock, RackRecoverySignal, SharedMemoryRegion,
+    MappedBankMetadata, MonotonicClock, RackRecoverySignal, SharedMemoryRegion,
 };
 
 const STEREO_CHANNELS: u32 = 2;
 const MAX_SAMPLES: usize = sp_engine::MAX_MIX_FRAMES * sp_engine::MIX_CHANNELS;
-
-#[derive(Clone, Copy)]
-enum RackInputs<'a> {
-    Shared(&'a [f32]),
-    PerRack(&'a [[f32; MAX_SAMPLES]; MAX_RACKS]),
-}
 
 /// Fixed callback-owned automation payload for one product rack.
 #[derive(Clone, Copy)]
@@ -74,9 +68,6 @@ impl Default for RackAutomationEvents {
     }
 }
 
-static EMPTY_RACK_AUTOMATION: [RackAutomationEvents; MAX_RACKS] =
-    [RackAutomationEvents::new(); MAX_RACKS];
-
 struct RackDispatchState {
     rack_index: usize,
     /// A pipelined rack is dispatched after this block's observations and its result is mixed
@@ -121,7 +112,7 @@ impl PreparedRackLane {
 
     /// The worker recovery signal that identifies this lane's worker.
     #[must_use]
-    pub fn recovery(&self) -> Option<&Arc<RackRecoverySignal>> {
+    pub fn recovery(&self) -> &Arc<RackRecoverySignal> {
         self.0.lane.recovery()
     }
 }
@@ -166,73 +157,6 @@ enum DispatchPass {
 }
 
 impl RackSharedMemoryDispatcher {
-    /// Creates a dispatcher from control-plane-created active mappings.
-    ///
-    /// A distinct inactive mapping is allocated beside every supplied active mapping here,
-    /// before the callback receives this value. New product code may instead construct the
-    /// complete pairs and call [`Self::with_mapped_banks`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when there are more than the fixed rack capacity, a backup mapping
-    /// cannot be created, or macOS cannot initialize its shared monotonic clock.
-    pub fn new(regions: Vec<SharedMemoryRegion>) -> io::Result<Self> {
-        Self::new_indexed(regions.into_iter().enumerate().collect())
-    }
-
-    /// Creates a dispatcher while preserving each mapping's product rack index.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for a duplicate/out-of-range index or if a backup mapping cannot be
-    /// created.
-    pub fn new_indexed(regions: Vec<(usize, SharedMemoryRegion)>) -> io::Result<Self> {
-        let mut banks = Vec::with_capacity(regions.len());
-        for (rack_index, region) in regions {
-            banks.push((
-                rack_index,
-                MappedRackBanks::with_active_region(region)?,
-                None,
-            ));
-        }
-        Self::with_recovery_mapped_banks(banks)
-    }
-
-    /// Creates a dispatcher from already-created stable active/inactive bank pairs.
-    ///
-    /// All mappings, heap storage, and clock setup happen before the callback receives this
-    /// value. Each pair keeps both callback-visible mapping addresses stable across worker
-    /// replacement.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the rack count exceeds capacity or macOS cannot initialize its
-    /// shared monotonic clock.
-    pub fn with_mapped_banks(banks: Vec<MappedRackBanks>) -> io::Result<Self> {
-        Self::with_recovery_mapped_banks(
-            banks
-                .into_iter()
-                .enumerate()
-                .map(|(index, banks)| (index, banks, None))
-                .collect(),
-        )
-    }
-
-    /// Creates a dispatcher with stable bank pairs and lock-free recovery handshakes.
-    ///
-    /// # Errors
-    /// Returns an error when the monotonic clock is unavailable.
-    pub fn new_indexed_recoverable(
-        banks: Vec<(usize, MappedRackBanks, Arc<RackRecoverySignal>)>,
-    ) -> io::Result<Self> {
-        Self::with_recovery_mapped_banks(
-            banks
-                .into_iter()
-                .map(|(index, banks, recovery)| (index, banks, Some(recovery)))
-                .collect(),
-        )
-    }
-
     /// Installs the control plane's fixed-order bank pairs and current active indices.
     ///
     /// The control plane must supply the live worker's index after retiring the opposite
@@ -259,19 +183,6 @@ impl RackSharedMemoryDispatcher {
             })
             .collect::<io::Result<Vec<_>>>()?;
         Self::from_lanes(clock, lanes)
-    }
-
-    fn with_recovery_mapped_banks(
-        banks: Vec<(usize, MappedRackBanks, Option<Arc<RackRecoverySignal>>)>,
-    ) -> io::Result<Self> {
-        let clock = MonotonicClock::new()?;
-        Self::from_lanes(
-            clock,
-            banks
-                .into_iter()
-                .map(|(index, banks, recovery)| (index, RackLane::new(clock, banks, recovery)))
-                .collect(),
-        )
     }
 
     fn from_lanes(clock: MonotonicClock, lanes: Vec<(usize, RackLane)>) -> io::Result<Self> {
@@ -351,19 +262,13 @@ impl RackSharedMemoryDispatcher {
         }
     }
 
-    /// Returns the number of configured rack banks.
-    #[must_use]
-    pub fn rack_count(&self) -> usize {
-        self.racks.len()
-    }
-
     /// Advances only bank handshakes while the caller exclusively owns the stopped renderer.
     pub(crate) fn service_stopped_recoveries(
         &mut self,
     ) -> [Option<Arc<RackRecoverySignal>>; MAX_RACKS] {
         let mut attached = std::array::from_fn(|_| None);
         for rack in &mut self.racks {
-            attached[rack.rack_index] = rack.lane.recovery().cloned();
+            attached[rack.rack_index] = Some(Arc::clone(rack.lane.recovery()));
             rack.lane.service_recovery(self.block_index);
         }
         attached
@@ -399,106 +304,6 @@ impl RackSharedMemoryDispatcher {
             .map(|rack| rack.lane.banks().metadata())
     }
 
-    /// Returns the non-active mapping name for a replacement worker launch.
-    #[must_use]
-    pub fn inactive_bank_name(&self, rack_index: usize) -> Option<&str> {
-        self.rack(rack_index)
-            .map(|rack| rack.lane.inactive_bank_name())
-    }
-
-    /// Reinitializes the inactive stable mapping for a replacement worker before callback use.
-    ///
-    /// The operation is a control-plane setup action. It cannot recycle abandoned or in-flight
-    /// slots because the inactive mapping must be fully quiescent.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for an unknown rack or a bank that has not been safely retired.
-    pub fn prepare_replacement_bank(
-        &mut self,
-        rack_index: usize,
-        generation: u64,
-    ) -> io::Result<MappedBankMetadata> {
-        self.rack_mut(rack_index)?
-            .lane
-            .prepare_replacement_bank(generation)
-    }
-
-    /// Switches a faulted rack to its prepared replacement mapping at a callback boundary.
-    ///
-    /// The previous active mapping is retained as `Retiring`; callers must later use
-    /// [`Self::retire_replaced_bank_after_worker_exit`] only after the old worker is reaped.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when a request is still live, the rack is not closed for replacement,
-    /// or the inactive bank is not prepared.
-    pub fn activate_prepared_replacement(
-        &mut self,
-        rack_index: usize,
-    ) -> io::Result<MappedBankMetadata> {
-        self.rack_mut(rack_index)?
-            .lane
-            .activate_prepared_replacement()
-    }
-
-    /// Makes a previously replaced mapping inactive after its old worker exits and is reaped.
-    ///
-    /// # Safety
-    ///
-    /// The old worker must be reaped and all handles to its mapping closed before this call.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for an unknown rack or if the mapping is not the safely retired bank.
-    pub unsafe fn retire_replaced_bank_after_worker_exit(
-        &mut self,
-        rack_index: usize,
-        bank_index: usize,
-        next_generation: u64,
-    ) -> io::Result<MappedBankMetadata> {
-        let rack = self.rack_mut(rack_index)?;
-        // SAFETY: upheld by this method's safety contract after resolving the rack.
-        unsafe {
-            rack.lane
-                .retire_replaced_bank_after_worker_exit(bank_index, next_generation)
-        }
-    }
-
-    /// Dispatches one stereo input block and observes completions until `deadline`.
-    ///
-    /// This callback operation never allocates, locks, logs, sleeps, launches a process, or
-    /// performs control IPC. `deadline` is a bounded per-block budget, not a worker wait.
-    pub fn process_block(
-        &mut self,
-        input: &[f32],
-        midi: &[MidiEvent],
-        frames: usize,
-        deadline: Duration,
-    ) {
-        self.process_block_with_events(input, None, midi, &EMPTY_RACK_AUTOMATION, frames, deadline);
-    }
-
-    /// Dispatches audio, sidechains, MIDI, and rack-targeted automation for one callback block.
-    pub fn process_block_with_events(
-        &mut self,
-        input: &[f32],
-        sidechains: Option<&SidechainSources<'_>>,
-        midi: &[MidiEvent],
-        automation: &[RackAutomationEvents; MAX_RACKS],
-        frames: usize,
-        deadline: Duration,
-    ) {
-        self.process_block_inputs(
-            RackInputs::Shared(input),
-            sidechains,
-            midi,
-            automation,
-            frames,
-            deadline,
-        );
-    }
-
     /// Dispatches a distinct stereo input to each rack in one callback batch. `sidechains`
     /// fills the aux region of every sidechained plug-in slot; `None` sends no sidechain.
     pub fn process_block_with_rack_inputs(
@@ -510,30 +315,7 @@ impl RackSharedMemoryDispatcher {
         frames: usize,
         deadline: Duration,
     ) {
-        self.process_block_inputs(
-            RackInputs::PerRack(inputs),
-            sidechains,
-            midi,
-            automation,
-            frames,
-            deadline,
-        );
-    }
-
-    fn process_block_inputs(
-        &mut self,
-        inputs: RackInputs<'_>,
-        sidechains: Option<&SidechainSources<'_>>,
-        midi: &[MidiEvent],
-        automation: &[RackAutomationEvents; MAX_RACKS],
-        frames: usize,
-        deadline: Duration,
-    ) {
-        if frames == 0
-            || frames > sp_engine::MAX_MIX_FRAMES
-            || matches!(inputs, RackInputs::Shared(input) if input.len() < frames * 2)
-            || midi.len() > MAX_MIDI_EVENTS
-        {
+        if frames == 0 || frames > sp_engine::MAX_MIX_FRAMES || midi.len() > MAX_MIDI_EVENTS {
             for rack in &mut self.racks {
                 rack.lane.close_invalid(self.block_index);
                 rack.lane.end_block();
@@ -612,19 +394,6 @@ impl RackSharedMemoryDispatcher {
             .map(Box::as_ref)
     }
 
-    fn rack_mut(&mut self, rack_index: usize) -> io::Result<&mut RackDispatchState> {
-        self.racks
-            .iter_mut()
-            .find(|rack| rack.rack_index == rack_index)
-            .map(Box::as_mut)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "rack index is outside dispatcher",
-                )
-            })
-    }
-
     /// Polls every live lane until each has a result or `deadline_tick` passes, then expires the
     /// lanes still awaiting: a hard miss that closes the lane until its worker is replaced.
     fn observe_until(&mut self, deadline_tick: u64) {
@@ -650,28 +419,10 @@ impl RackSharedMemoryDispatcher {
         }
     }
 
-    #[cfg(test)]
-    fn dispatch_open(
-        &mut self,
-        input: &[f32],
-        midi: &[MidiEvent],
-        automation: &[RackAutomationEvents; MAX_RACKS],
-        frames: usize,
-    ) {
-        self.dispatch_open_inputs(
-            DispatchPass::All,
-            RackInputs::Shared(input),
-            None,
-            midi,
-            automation,
-            frames,
-        );
-    }
-
     fn dispatch_open_inputs(
         &mut self,
         pass: DispatchPass,
-        inputs: RackInputs<'_>,
+        inputs: &[[f32; MAX_SAMPLES]; MAX_RACKS],
         sidechains: Option<&SidechainSources<'_>>,
         midi: &[MidiEvent],
         automation: &[RackAutomationEvents; MAX_RACKS],
@@ -689,10 +440,7 @@ impl RackSharedMemoryDispatcher {
             }
             let rack_index = rack.rack_index;
             let events = automation[rack_index].as_slice();
-            let input = match inputs {
-                RackInputs::Shared(input) => input,
-                RackInputs::PerRack(inputs) => &inputs[rack_index],
-            };
+            let input = &inputs[rack_index];
             let published = rack.lane.publish(self.block_index, None, |slot| {
                 copy_interleaved_stereo_to_planar(input, frames, slot);
                 let sidechain_slots = sidechains.map_or(0, |sidechains| {
@@ -753,24 +501,86 @@ mod tests {
 
     use sp_shared_memory::{BLOCK_EVENT_PARAMETER, BlockEvent, MAX_RACKS, SlotState};
     use sp_shared_memory_os::{
-        MappedBankLifecycle, MappedRackBanks, RackRecoverySignal, RackRecoveryState,
-        SharedMemoryRegion,
+        MappedBankLifecycle, RackRecoverySignal, RackRecoveryState, SharedMemoryRegion,
+        reset_reaped_region,
     };
 
     use super::{MidiEvent, RackAudioSource, RackAutomationEvents, RackSharedMemoryDispatcher};
 
+    static EMPTY_RACK_AUTOMATION: [RackAutomationEvents; MAX_RACKS] =
+        [RackAutomationEvents::new(); MAX_RACKS];
+
+    /// The same interleaved stereo input for every rack.
+    fn inputs(input: &[f32]) -> Box<[[f32; super::MAX_SAMPLES]; MAX_RACKS]> {
+        let mut inputs: Box<[_; MAX_RACKS]> = vec![[0.0; super::MAX_SAMPLES]; MAX_RACKS]
+            .try_into()
+            .expect("one input per rack");
+        for rack in inputs.iter_mut() {
+            rack[..input.len()].copy_from_slice(input);
+        }
+        inputs
+    }
+
+    fn process(
+        dispatcher: &mut RackSharedMemoryDispatcher,
+        input: &[f32],
+        frames: usize,
+        deadline: Duration,
+    ) {
+        dispatcher.process_block_with_rack_inputs(
+            &inputs(input),
+            None,
+            &[],
+            &EMPTY_RACK_AUTOMATION,
+            frames,
+            deadline,
+        );
+    }
+
+    fn dispatch_open(
+        dispatcher: &mut RackSharedMemoryDispatcher,
+        input: &[f32],
+        midi: &[MidiEvent],
+        automation: &[RackAutomationEvents; MAX_RACKS],
+        frames: usize,
+    ) {
+        dispatcher.dispatch_open_inputs(
+            super::DispatchPass::All,
+            &inputs(input),
+            None,
+            midi,
+            automation,
+            frames,
+        );
+    }
+
+    /// Two mappings with these generations, or `None` where the macOS sandbox used by CI
+    /// forbids POSIX shared memory.
+    fn regions(generations: [u64; 2]) -> Option<[SharedMemoryRegion; 2]> {
+        match generations.map(SharedMemoryRegion::create) {
+            [Ok(active), Ok(inactive)] => Some([active, inactive]),
+            [Err(error), _] | [_, Err(error)]
+                if error.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                None
+            }
+            [Err(error), _] | [_, Err(error)] => panic!("regions: {error}"),
+        }
+    }
+
     fn dispatcher(racks: usize) -> Option<RackSharedMemoryDispatcher> {
-        let regions = match (0..racks)
-            .map(|index| SharedMemoryRegion::create(u64::try_from(index + 1).unwrap_or(u64::MAX)))
-            .collect::<Result<Vec<_>, _>>()
-        {
-            Ok(regions) => regions,
-            // The macOS sandbox used by CI can forbid POSIX shared-memory creation. The same
-            // test remains deterministic on a normal macOS host and needs no audio device.
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return None,
-            Err(error) => panic!("regions: {error}"),
-        };
-        Some(RackSharedMemoryDispatcher::new(regions).expect("dispatcher"))
+        let mappings = (0..racks)
+            .map(|index| {
+                let generation = u64::try_from(index + 1).expect("small rack index");
+                Some((
+                    index,
+                    regions([generation, generation + 1])?,
+                    0,
+                    Arc::new(RackRecoverySignal::new()),
+                ))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(RackSharedMemoryDispatcher::with_rack_banks(mappings).expect("dispatcher"))
     }
 
     fn complete(dispatcher: &mut RackSharedMemoryDispatcher, rack_index: usize, samples: [f32; 4]) {
@@ -807,7 +617,7 @@ mod tests {
     }
 
     fn publish(dispatcher: &mut RackSharedMemoryDispatcher, input: &[f32], midi: &[MidiEvent]) {
-        dispatcher.dispatch_open(input, midi, &super::EMPTY_RACK_AUTOMATION, 2);
+        dispatch_open(dispatcher, input, midi, &EMPTY_RACK_AUTOMATION, 2);
     }
 
     #[test]
@@ -819,7 +629,7 @@ mod tests {
         publish(&mut dispatcher, &input, &[]);
         let live = dispatcher.racks[0].lane.live().expect("request");
 
-        dispatcher.process_block(&input, &[], 2, Duration::from_millis(2));
+        process(&mut dispatcher, &input, 2, Duration::from_millis(2));
         let telemetry = dispatcher.telemetry(0).expect("telemetry");
         assert!(telemetry.completion_observation_passes > 2);
         assert_eq!(telemetry.completion_observation_deadline_stops, 1);
@@ -867,7 +677,7 @@ mod tests {
         slot.claim_for_processing_at(1, dispatcher.clock.now_ticks())
             .expect("claim");
 
-        dispatcher.process_block(&input, &[], 2, Duration::ZERO);
+        process(&mut dispatcher, &input, 2, Duration::ZERO);
 
         let telemetry = dispatcher.telemetry(0).expect("telemetry");
         assert_eq!(telemetry.deadline_misses, 1);
@@ -883,17 +693,17 @@ mod tests {
 
     #[test]
     fn sparse_product_rack_indices_are_preserved() {
-        let region = match SharedMemoryRegion::create(1) {
-            Ok(region) => region,
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
-            Err(error) => panic!("region: {error}"),
+        let Some(regions) = regions([1, 2]) else {
+            return;
         };
+        let recovery = Arc::new(RackRecoverySignal::new());
         let mut dispatcher =
-            RackSharedMemoryDispatcher::new_indexed(vec![(3, region)]).expect("indexed dispatcher");
+            RackSharedMemoryDispatcher::with_rack_banks(vec![(3, regions, 0, recovery)])
+                .expect("indexed dispatcher");
         let input = [0.0; 4];
         publish(&mut dispatcher, &input, &[]);
         complete(&mut dispatcher, 0, [1.0, 2.0, 3.0, 4.0]);
-        dispatcher.process_block(&input, &[], 2, Duration::ZERO);
+        process(&mut dispatcher, &input, 2, Duration::ZERO);
 
         let sources = dispatcher.sources();
         assert!(matches!(sources[0], RackAudioSource::None));
@@ -933,75 +743,28 @@ mod tests {
     }
 
     #[test]
-    fn replacement_switches_generation_at_stable_addresses_and_retires_old_bank() {
-        let Some(mut dispatcher) = dispatcher(1) else {
+    fn callback_acknowledges_external_replacement_at_block_boundaries() {
+        let Some(mut owners) = regions([7, 8]) else {
             return;
         };
-        let initial = dispatcher.bank_metadata(0).expect("bank metadata");
-        assert_eq!(initial[0].lifecycle, MappedBankLifecycle::Active);
-        assert_eq!(initial[1].lifecycle, MappedBankLifecycle::Inactive);
-        let prepared = dispatcher.prepare_replacement_bank(0, 11).expect("prepare");
-        assert_eq!(prepared.address, initial[1].address);
-        assert_eq!(prepared.identity.generation, 11);
-
-        let input = [0.0; 4];
-        publish(&mut dispatcher, &input, &[]);
-        dispatcher.process_block(&input, &[], 2, Duration::ZERO);
-        let retiring = dispatcher
-            .activate_prepared_replacement(0)
-            .expect("activate replacement");
-        assert_eq!(retiring.identity.index, 0);
-        assert_eq!(retiring.address, initial[0].address);
-        let switched = dispatcher.bank_metadata(0).expect("switched metadata");
-        assert_eq!(switched[1].lifecycle, MappedBankLifecycle::Active);
-        assert_eq!(switched[1].address, initial[1].address);
-        assert_eq!(switched[1].identity.generation, 11);
-        assert_eq!(switched[0].lifecycle, MappedBankLifecycle::Retiring);
-
-        // SAFETY: this test never launches a worker for the replaced mapping.
-        let retired = unsafe {
-            dispatcher
-                .retire_replaced_bank_after_worker_exit(0, retiring.identity.index, 13)
-                .expect("retire old mapping")
-        };
-        assert_eq!(retired.address, initial[0].address);
-        assert_eq!(retired.identity.generation, 13);
-        assert_eq!(retired.lifecycle, MappedBankLifecycle::Inactive);
-    }
-
-    #[test]
-    fn callback_acknowledges_external_replacement_at_block_boundaries() {
-        let mut owners = match [SharedMemoryRegion::create(7), SharedMemoryRegion::create(8)] {
-            [Ok(active), Ok(inactive)] => [active, inactive],
-            [Err(error), _] | [_, Err(error)]
-                if error.kind() == std::io::ErrorKind::PermissionDenied =>
-            {
-                return;
-            }
-            [Err(error), _] | [_, Err(error)] => panic!("regions: {error}"),
-        };
-        let callback_active = SharedMemoryRegion::open(owners[0].name()).expect("active mapping");
-        let callback_inactive =
-            SharedMemoryRegion::open(owners[1].name()).expect("inactive mapping");
-        // SAFETY: no worker is launched in this test and the second mapping begins inactive.
-        let banks = unsafe { MappedRackBanks::from_regions(callback_active, callback_inactive) }
-            .expect("mapped pair");
+        let callback_banks =
+            [0, 1].map(|bank| SharedMemoryRegion::open(owners[bank].name()).expect("mapping"));
         let recovery = Arc::new(RackRecoverySignal::new());
-        let mut dispatcher = RackSharedMemoryDispatcher::new_indexed_recoverable(vec![(
+        let mut dispatcher = RackSharedMemoryDispatcher::with_rack_banks(vec![(
             0,
-            banks,
+            callback_banks,
+            0,
             Arc::clone(&recovery),
         )])
         .expect("dispatcher");
+        let initial = dispatcher.bank_metadata(0).expect("bank metadata");
 
         assert!(recovery.request_quiesce());
-        dispatcher.process_block(&[0.0; 4], &[], 2, Duration::ZERO);
+        process(&mut dispatcher, &[0.0; 4], 2, Duration::ZERO);
         assert_eq!(recovery.state(), RackRecoveryState::Quiescent);
-
-        // SAFETY: the callback acknowledged quiescence and no worker owns the inactive mapping.
-        unsafe { owners[1].reset_after_worker_exit(11) }.expect("prepare replacement");
+        reset_reaped_region(&mut owners[1], 11).expect("prepare replacement");
         assert!(recovery.publish_replacement(1, 11));
-        dispatcher.process_block(&[0.0; 4], &[], 2, Duration::ZERO);
+        process(&mut dispatcher, &[0.0; 4], 2, Duration::ZERO);
         assert_eq!(
             recovery.state(),
             RackRecoveryState::ReplacementActive {
@@ -1009,43 +772,37 @@ mod tests {
             }
         );
         assert_eq!(dispatcher.racks[0].lane.banks().active_index(), 1);
-
-        // SAFETY: no worker exists and the callback switched away from the retired mapping.
-        unsafe { owners[0].reset_after_worker_exit(13) }.expect("reset retired bank");
-        assert!(recovery.publish_retired_reset(0, 13));
-        dispatcher.process_block(&[0.0; 4], &[], 2, Duration::ZERO);
-        assert_eq!(recovery.state(), RackRecoveryState::QuiesceRequested);
+        let switched = dispatcher.bank_metadata(0).expect("switched metadata");
         assert_eq!(
-            dispatcher.racks[0].lane.banks().metadata()[0].lifecycle,
-            MappedBankLifecycle::Inactive
+            switched.map(|bank| bank.address),
+            initial.map(|bank| bank.address)
         );
+        assert_eq!(switched[0].lifecycle, MappedBankLifecycle::Retiring);
+        assert_eq!(switched[1].lifecycle, MappedBankLifecycle::Active);
+        assert_eq!(switched[1].identity.generation, 11);
+        reset_reaped_region(&mut owners[0], 13).expect("reset retired bank");
+        assert!(recovery.publish_retired_reset(0, 13));
+        process(&mut dispatcher, &[0.0; 4], 2, Duration::ZERO);
+        assert_eq!(recovery.state(), RackRecoveryState::QuiesceRequested);
+        let retired = dispatcher.bank_metadata(0).expect("retired metadata")[0];
+        assert_eq!(retired.lifecycle, MappedBankLifecycle::Inactive);
+        assert_eq!(retired.identity.generation, 13);
     }
 
     #[test]
     fn hard_deadline_miss_requests_bank_replacement() {
-        let [active, inactive] = match [
-            SharedMemoryRegion::create(21),
-            SharedMemoryRegion::create(22),
-        ] {
-            [Ok(active), Ok(inactive)] => [active, inactive],
-            [Err(error), _] | [_, Err(error)]
-                if error.kind() == std::io::ErrorKind::PermissionDenied =>
-            {
-                return;
-            }
-            [Err(error), _] | [_, Err(error)] => panic!("regions: {error}"),
+        let Some(regions) = regions([21, 22]) else {
+            return;
         };
-        // SAFETY: both mappings are fresh and no worker has been launched.
-        let banks =
-            unsafe { MappedRackBanks::from_regions(active, inactive) }.expect("mapped pair");
         let recovery = Arc::new(RackRecoverySignal::new());
-        let mut dispatcher = RackSharedMemoryDispatcher::new_indexed_recoverable(vec![(
+        let mut dispatcher = RackSharedMemoryDispatcher::with_rack_banks(vec![(
             0,
-            banks,
+            regions,
+            0,
             Arc::clone(&recovery),
         )])
         .expect("dispatcher");
-        dispatcher.process_block(&[0.0; 4], &[], 2, Duration::ZERO);
+        process(&mut dispatcher, &[0.0; 4], 2, Duration::ZERO);
 
         assert_eq!(recovery.state(), RackRecoveryState::QuiesceRequested);
         assert_eq!(
@@ -1059,7 +816,7 @@ mod tests {
                 .gate_closed_blocks,
             1
         );
-        dispatcher.process_block(&[0.0; 4], &[], 2, Duration::ZERO);
+        process(&mut dispatcher, &[0.0; 4], 2, Duration::ZERO);
         assert_eq!(recovery.state(), RackRecoveryState::Quiescent);
         assert_eq!(
             dispatcher
@@ -1075,8 +832,7 @@ mod tests {
         let Some(mut dispatcher) = dispatcher(2) else {
             return;
         };
-        let recovery = Arc::new(RackRecoverySignal::new());
-        dispatcher.racks[0].lane.set_recovery(Arc::clone(&recovery));
+        let recovery = Arc::clone(dispatcher.racks[0].lane.recovery());
         let mut active_owner =
             SharedMemoryRegion::open(dispatcher.racks[0].lane.banks().bank(0).unwrap().name())
                 .expect("active owner mapping");
@@ -1092,11 +848,9 @@ mod tests {
                 .as_ref()
                 .is_some_and(|signal| Arc::ptr_eq(signal, &recovery))
         );
-        assert!(attached[1..].iter().all(Option::is_none));
+        assert!(attached[2..].iter().all(Option::is_none));
         assert_eq!(recovery.state(), RackRecoveryState::Quiescent);
-
-        // SAFETY: this test has no native callback or worker, and the dispatcher is quiescent.
-        unsafe { inactive_owner.reset_after_worker_exit(11) }.expect("replacement mapping");
+        reset_reaped_region(&mut inactive_owner, 11).expect("replacement mapping");
         assert!(recovery.publish_replacement(1, 11));
         dispatcher.service_stopped_recoveries();
         assert_eq!(dispatcher.racks[0].lane.banks().active_index(), 1);
@@ -1106,8 +860,7 @@ mod tests {
                 retiring_bank_index: 0
             }
         );
-        // SAFETY: no worker exists and the stopped dispatcher no longer selects this bank.
-        unsafe { active_owner.reset_after_worker_exit(13) }.expect("retired mapping reset");
+        reset_reaped_region(&mut active_owner, 13).expect("retired mapping reset");
         assert!(recovery.publish_retired_reset(0, 13));
         dispatcher.service_stopped_recoveries();
         assert_eq!(recovery.state(), RackRecoveryState::Idle);
@@ -1147,14 +900,19 @@ mod tests {
             return;
         };
         assert!(dispatcher.set_pipelined(0, true));
-        dispatcher.process_block(&[0.25, -0.25, 0.5, -0.5], &[], 2, Duration::ZERO);
+        process(
+            &mut dispatcher,
+            &[0.25, -0.25, 0.5, -0.5],
+            2,
+            Duration::ZERO,
+        );
         // The first block only publishes; there is no result to mix yet and no miss.
         assert!(matches!(dispatcher.sources()[0], RackAudioSource::None));
         assert_eq!(dispatcher.telemetry(0).unwrap().deadline_misses, 0);
         complete(&mut dispatcher, 0, [1.0, -1.0, 0.5, -0.5]);
 
         let second = [0.75, -0.75, 0.125, -0.125];
-        dispatcher.process_block(&second, &[], 2, Duration::ZERO);
+        process(&mut dispatcher, &second, 2, Duration::ZERO);
         let RackAudioSource::Wet(wet) = dispatcher.sources()[0] else {
             panic!("the previous block's completion must be mixed");
         };
@@ -1193,46 +951,17 @@ mod tests {
         };
         assert!(dispatcher.set_pipelined(1, true));
         let input = [0.0; 4];
-        dispatcher.process_block(&input, &[], 2, Duration::ZERO);
+        process(&mut dispatcher, &input, 2, Duration::ZERO);
         // Rack 0 (same block) missed at once; rack 1 had its first request published.
         assert_eq!(dispatcher.telemetry(0).unwrap().deadline_misses, 1);
         assert_eq!(dispatcher.telemetry(1).unwrap().deadline_misses, 0);
-        dispatcher.process_block(&input, &[], 2, Duration::ZERO);
+        process(&mut dispatcher, &input, 2, Duration::ZERO);
         let telemetry = dispatcher.telemetry(1).unwrap();
         assert_eq!(telemetry.deadline_misses, 1);
         assert!(
             dispatcher.racks[1].lane.live().is_none(),
             "the missed request is abandoned"
         );
-    }
-
-    #[test]
-    fn publishes_interleaved_input_as_planar_and_consumes_valid_stereo_wet() {
-        let Some(mut dispatcher) = dispatcher(1) else {
-            return;
-        };
-        let input = [0.25, -0.25, 0.5, -0.5];
-        publish(&mut dispatcher, &input, &[]);
-        let live = dispatcher.racks[0].lane.live().expect("request");
-        let slot = dispatcher.racks[0]
-            .lane
-            .banks()
-            .bank(live.bank_index)
-            .expect("live bank")
-            .bank()
-            .slot(live.slot_index)
-            .expect("slot");
-        assert_eq!(&slot.input_audio[0][..2], &[0.25, 0.5]);
-        assert_eq!(&slot.input_audio[1][..2], &[-0.25, -0.5]);
-
-        complete(&mut dispatcher, 0, [1.0, -1.0, 0.5, -0.5]);
-        dispatcher.process_block(&input, &[], 2, Duration::ZERO);
-        let sources = dispatcher.sources();
-        let RackAudioSource::Wet(wet) = sources[0] else {
-            panic!("valid completion must provide wet audio");
-        };
-        assert_eq!(&wet[..4], &[1.0, -1.0, 0.5, -0.5]);
-        assert_eq!(dispatcher.telemetry(0).expect("telemetry").completed, 1);
     }
 
     #[test]
@@ -1244,7 +973,7 @@ mod tests {
             let input: Vec<f32> = (0..frames * 2)
                 .map(|sample| f32::from(u8::try_from(sample).expect("small block sample index")))
                 .collect();
-            dispatcher.dispatch_open(&input, &[], &super::EMPTY_RACK_AUTOMATION, frames);
+            dispatch_open(&mut dispatcher, &input, &[], &EMPTY_RACK_AUTOMATION, frames);
             let live = dispatcher.racks[0].lane.live().expect("request");
             assert_eq!(live.request.frame_count as usize, frames);
             let slot = dispatcher.racks[0]
@@ -1301,7 +1030,7 @@ mod tests {
             &inputs,
             None,
             &[],
-            &super::EMPTY_RACK_AUTOMATION,
+            &EMPTY_RACK_AUTOMATION,
             32,
             Duration::ZERO,
         );
@@ -1338,7 +1067,7 @@ mod tests {
             flags: 1,
         };
         assert!(automation[0].push(event));
-        dispatcher.dispatch_open(&[0.0; 4], &[], &automation, 2);
+        dispatch_open(&mut dispatcher, &[0.0; 4], &[], &automation, 2);
         let live = dispatcher.racks[0].lane.live().expect("request");
         let slot = dispatcher.racks[0]
             .lane
@@ -1351,7 +1080,7 @@ mod tests {
         assert_eq!(slot.events[0], event);
 
         complete(&mut dispatcher, 0, [0.25; 4]);
-        dispatcher.process_block(&[0.0; 4], &[], 2, Duration::ZERO);
+        process(&mut dispatcher, &[0.0; 4], 2, Duration::ZERO);
         assert!(matches!(dispatcher.sources()[0], RackAudioSource::Wet(_)));
         let telemetry = dispatcher.telemetry(0).expect("telemetry");
         assert_eq!(telemetry.completed, 1);
@@ -1383,7 +1112,7 @@ mod tests {
         slot.publish_completion_at(2, ticket, dispatcher.clock.now_ticks())
             .expect("complete");
 
-        dispatcher.process_block(&input, &[], 2, Duration::ZERO);
+        process(&mut dispatcher, &input, 2, Duration::ZERO);
         let sources = dispatcher.sources();
         assert!(matches!(sources[0], RackAudioSource::Wet(_)));
         assert!(matches!(sources[1], RackAudioSource::None));
@@ -1394,64 +1123,45 @@ mod tests {
     }
 
     #[test]
-    fn malformed_target_completion_cannot_close_an_unaffected_rack() {
-        let Some(mut dispatcher) = dispatcher(2) else {
-            return;
-        };
-        let input = [0.0; 4];
-        publish(&mut dispatcher, &input, &[]);
-        complete(&mut dispatcher, 0, [0.25, -0.25, 0.5, -0.5]);
-        complete(&mut dispatcher, 1, [0.0; 4]);
-        let target = dispatcher.racks[1]
-            .lane
-            .live()
-            .expect("target live request");
-        dispatcher.racks[1]
-            .lane
-            .banks_mut()
-            .bank_mut(target.bank_index)
-            .expect("target bank")
-            .bank_mut()
-            .slot_mut(target.slot_index)
-            .expect("target slot")
-            .metadata
-            .completion_sequence
-            .store(target.ticket.sequence.saturating_add(1), Ordering::Release);
+    fn stale_completion_ticket_cannot_close_an_unaffected_rack() {
+        for stale_generation in [false, true] {
+            let Some(mut dispatcher) = dispatcher(2) else {
+                return;
+            };
+            let input = [0.0; 4];
+            publish(&mut dispatcher, &input, &[]);
+            complete(&mut dispatcher, 0, [0.25, -0.25, 0.5, -0.5]);
+            complete(&mut dispatcher, 1, [0.0; 4]);
+            let target = dispatcher.racks[1]
+                .lane
+                .live()
+                .expect("target live request");
+            let metadata = &dispatcher.racks[1]
+                .lane
+                .banks()
+                .bank(target.bank_index)
+                .expect("target bank")
+                .bank()
+                .slot(target.slot_index)
+                .expect("target slot")
+                .metadata;
+            if stale_generation {
+                metadata
+                    .completion_generation
+                    .store(target.ticket.generation + 1, Ordering::Release);
+            } else {
+                metadata
+                    .completion_sequence
+                    .store(target.ticket.sequence + 1, Ordering::Release);
+            }
 
-        dispatcher.process_block(&input, &[], 2, Duration::ZERO);
-        assert!(matches!(dispatcher.sources()[0], RackAudioSource::Wet(_)));
-        assert!(matches!(dispatcher.sources()[1], RackAudioSource::None));
-        assert_eq!(dispatcher.telemetry(0).expect("unaffected").completed, 1);
-        assert_eq!(
-            dispatcher.telemetry(1).expect("target").stale_completions,
-            1
-        );
-    }
-
-    #[test]
-    fn rejects_a_stale_completion_ticket() {
-        let Some(mut dispatcher) = dispatcher(1) else {
-            return;
-        };
-        let input = [0.0; 4];
-        publish(&mut dispatcher, &input, &[]);
-        let live = dispatcher.racks[0].lane.live().expect("live request");
-        complete(&mut dispatcher, 0, [0.0; 4]);
-        dispatcher.racks[0]
-            .lane
-            .banks_mut()
-            .bank_mut(live.bank_index)
-            .expect("live bank")
-            .bank_mut()
-            .slot_mut(live.slot_index)
-            .expect("slot")
-            .metadata
-            .completion_generation
-            .store(live.ticket.generation.saturating_add(1), Ordering::Relaxed);
-
-        dispatcher.process_block(&input, &[], 2, Duration::ZERO);
-        let telemetry = dispatcher.telemetry(0).expect("telemetry");
-        assert_eq!(telemetry.stale_completions, 1);
-        assert_eq!(telemetry.fallback_activations, 1);
+            process(&mut dispatcher, &input, 2, Duration::ZERO);
+            assert!(matches!(dispatcher.sources()[0], RackAudioSource::Wet(_)));
+            assert!(matches!(dispatcher.sources()[1], RackAudioSource::None));
+            assert_eq!(dispatcher.telemetry(0).expect("unaffected").completed, 1);
+            let telemetry = dispatcher.telemetry(1).expect("target");
+            assert_eq!(telemetry.stale_completions, 1);
+            assert_eq!(telemetry.fallback_activations, 1);
+        }
     }
 }

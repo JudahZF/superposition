@@ -9,7 +9,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// SDK-free fixed-capacity serial rack contracts and lifecycle orchestration.
+/// SDK-free bounded queues, bus layouts, and block types for one hosted plug-in.
 pub mod adapter;
 #[cfg(all(any(target_os = "linux", windows), feature = "editor-window"))]
 mod editor_common;
@@ -39,17 +39,6 @@ impl Vst3BundlePath {
     pub fn as_path(&self) -> &Path {
         &self.0
     }
-}
-
-/// Metadata discovered from a VST3 bundle without loading it into the app process.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Vst3PluginDescriptor {
-    /// Vendor-assigned class identifier.
-    pub class_id: String,
-    /// User-visible plug-in name.
-    pub name: String,
-    /// User-visible vendor name.
-    pub vendor: String,
 }
 
 /// CPU architecture advertised by a VST3 bundle executable.
@@ -102,21 +91,6 @@ pub struct Vst3BundleInfo {
     pub executable_name: String,
     /// Whether the bundle includes code this host executes natively.
     pub native: bool,
-}
-
-/// Reportable result of a scanning attempt.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ScanOutcome {
-    /// The bundle layout is valid and can be scanned on this architecture.
-    Supported,
-    /// The bundle layout is valid but has no code this host executes natively.
-    UnsupportedArchitecture,
-    /// The path does not have the expected VST3 bundle layout.
-    InvalidBundle,
-    /// A future isolated scan did not finish within its deadline.
-    TimedOut,
-    /// A future isolated scan process terminated unexpectedly.
-    Crashed,
 }
 
 /// Error returned when a path is not an inspectable VST3 bundle.
@@ -424,9 +398,6 @@ fn fat_cpu_types(bytes: &[u8], little_endian: bool, entry_size: usize) -> Vec<u3
     let Ok(count) = usize::try_from(count) else {
         return Vec::new();
     };
-    if entry_size < 4 {
-        return Vec::new();
-    }
     let Some(available) = bytes.len().checked_sub(8) else {
         return Vec::new();
     };
@@ -434,30 +405,9 @@ fn fat_cpu_types(bytes: &[u8], little_endian: bool, entry_size: usize) -> Vec<u3
     if count > MAX_FAT_ARCHITECTURES || count > complete_entries {
         return Vec::new();
     }
-    let Some(header_end) = count
-        .checked_mul(entry_size)
-        .and_then(|entries| 8usize.checked_add(entries))
-    else {
-        return Vec::new();
-    };
-    if header_end > bytes.len() {
-        return Vec::new();
-    }
-
-    let mut architectures = Vec::with_capacity(count);
-    for index in 0..count {
-        let Some(offset) = index
-            .checked_mul(entry_size)
-            .and_then(|entry| 8usize.checked_add(entry))
-        else {
-            return Vec::new();
-        };
-        let Some(cpu) = read_u32(bytes, offset, little_endian) else {
-            return Vec::new();
-        };
-        architectures.push(cpu);
-    }
-    architectures
+    (0..count)
+        .filter_map(|index| read_u32(bytes, 8 + index * entry_size, little_endian))
+        .collect()
 }
 
 fn read_u32(bytes: &[u8], offset: usize, little_endian: bool) -> Option<u32> {
@@ -467,36 +417,6 @@ fn read_u32(bytes: &[u8], offset: usize, little_endian: bool) -> Option<u32> {
     } else {
         u32::from_be_bytes(bytes)
     })
-}
-
-/// Helper-side contract for reading VST3 bundle metadata.
-pub trait Vst3Inspector {
-    /// Inspects a bundle without exposing SDK types to callers.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the bundle cannot be inspected safely.
-    fn inspect(
-        &self,
-        bundle: &Vst3BundlePath,
-    ) -> Result<Vec<Vst3PluginDescriptor>, Box<dyn std::error::Error + Send + Sync>>;
-}
-
-/// Deterministic inspector for tests that must not inspect a real bundle.
-#[derive(Clone, Debug, Default)]
-pub struct FakeVst3Inspector;
-
-impl Vst3Inspector for FakeVst3Inspector {
-    fn inspect(
-        &self,
-        _bundle: &Vst3BundlePath,
-    ) -> Result<Vec<Vst3PluginDescriptor>, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(vec![Vst3PluginDescriptor {
-            class_id: "FAKE-VST3-CLASS-ID".to_owned(),
-            name: "Fake VST3".to_owned(),
-            vendor: "Superposition Tests".to_owned(),
-        }])
-    }
 }
 
 /// Isolated VST3 SDK hosting boundary (`vst3-host`).
@@ -509,8 +429,7 @@ pub mod sdk;
 #[cfg(test)]
 mod tests {
     use super::{
-        FakeVst3Inspector, Vst3Architecture, Vst3BundlePath, Vst3Inspector, probe_elf_architecture,
-        probe_macho_architecture, probe_pe_architecture,
+        Vst3Architecture, probe_elf_architecture, probe_macho_architecture, probe_pe_architecture,
     };
 
     #[test]
@@ -666,14 +585,5 @@ mod tests {
         assert_eq!(info.executable_name, "Multi.so");
         assert!(info.native);
         std::fs::remove_dir_all(root).expect("remove test bundle");
-    }
-
-    #[test]
-    fn fake_inspector_returns_a_deterministic_descriptor() {
-        let descriptors = FakeVst3Inspector
-            .inspect(&Vst3BundlePath::new("unused.vst3"))
-            .expect("fake inspection should succeed");
-
-        assert_eq!(descriptors[0].class_id, "FAKE-VST3-CLASS-ID");
     }
 }

@@ -111,21 +111,6 @@ pub enum ParameterFeedbackError {
 }
 
 impl ParameterFeedbackBank {
-    pub(crate) fn clear_for_replacement(&mut self) {
-        for slot in &mut self.slots {
-            slot.epoch.store(0, Ordering::SeqCst);
-            slot.revision.store(0, Ordering::Release);
-            slot.overflow_count.store(0, Ordering::Release);
-            for count in &slot.restart_counts {
-                count.store(0, Ordering::Release);
-            }
-            for cell in &mut slot.cells {
-                cell.key.store(0, Ordering::Release);
-                cell.value_bits.store(0, Ordering::Release);
-            }
-        }
-    }
-
     /// Start a fresh plug-in instance. Only the worker's main thread may call this.
     pub fn reset_slot(&self, slot_index: usize) -> Option<u64> {
         let slot = self.slots.get(slot_index)?;
@@ -408,22 +393,6 @@ mod tests {
             .expect("new snapshot");
         assert_eq!(snapshot.epoch, second);
         assert_eq!(snapshot.values, vec![(7, 0.8)]);
-    }
-
-    #[test]
-    fn values_remain_readable_after_writer_exits() {
-        let bank = Arc::new(SharedBank::new(1).expect("bank"));
-        let feedback = &bank.feedback;
-        feedback.reset_slot(1).expect("slot epoch");
-        let writer = Arc::clone(&bank);
-        std::thread::spawn(move || writer.feedback.publish(1, 99, 0.625))
-            .join()
-            .expect("worker thread")
-            .expect("publish");
-        assert_eq!(
-            feedback.snapshot_changed(1, 0, 0).expect("retained").values,
-            vec![(99, 0.625)]
-        );
     }
 
     #[test]

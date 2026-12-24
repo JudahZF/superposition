@@ -32,8 +32,6 @@ pub enum WorkerObservation {
     Completed(BlockTicket),
     /// Shared protocol validation rejected the worker result.
     ProtocolFault(ProtocolError),
-    /// The control plane observed that the worker exited or became unavailable.
-    WorkerExited,
 }
 
 /// Rack-local reasons for selecting deterministic fallback.
@@ -41,8 +39,6 @@ pub enum WorkerObservation {
 pub enum FallbackReason {
     /// The expected completion was absent at its deadline.
     DeadlineMiss,
-    /// The worker exited or failed its liveness contract.
-    WorkerExited,
     /// Completion metadata exceeded a fixed protocol capacity.
     MalformedCompletion,
     /// A completion generation or sequence did not match the live request.
@@ -68,15 +64,13 @@ pub enum GateOutcome {
 
 /// Deterministic, nonblocking state machine for one isolated rack worker.
 ///
-/// The gate accepts at most one live ticket. A deadline, worker loss, or protocol fault
+/// The gate accepts at most one live ticket. A missed deadline or a protocol fault
 /// closes only this rack and permanently rejects late results. Reopening requires an
 /// explicit control-thread reset after the old worker is reaped and a fresh bank is
 /// installed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RackGate {
     state: RackGateState,
-    consecutive_deadline_misses: u8,
-    expired_ticket: Option<BlockTicket>,
 }
 
 impl RackGate {
@@ -85,8 +79,6 @@ impl RackGate {
     pub const fn new() -> Self {
         Self {
             state: RackGateState::Open,
-            consecutive_deadline_misses: 0,
-            expired_ticket: None,
         }
     }
 
@@ -120,32 +112,12 @@ impl RackGate {
     pub fn observe(&mut self, observation: WorkerObservation, block_index: u64) -> GateOutcome {
         match self.state {
             RackGateState::Closed { reason, .. } => GateOutcome::UseFallback(reason),
-            RackGateState::Open => match observation {
-                WorkerObservation::WorkerExited => {
-                    self.close(FallbackReason::WorkerExited, block_index)
-                }
-                // A completion for a ticket that already expired is late, not a protocol
-                // violation: the block was rendered with fallback and the gate stays usable.
-                WorkerObservation::Completed(completed)
-                    if self.expired_ticket == Some(completed) =>
-                {
-                    self.expired_ticket = None;
-                    GateOutcome::UseFallback(FallbackReason::DeadlineMiss)
-                }
-                _ => self.close(FallbackReason::InvalidProtocolState, block_index),
-            },
+            RackGateState::Open => self.close(FallbackReason::InvalidProtocolState, block_index),
             RackGateState::Awaiting { ticket, .. } => match observation {
                 WorkerObservation::Pending => GateOutcome::Awaiting,
                 WorkerObservation::Completed(completed) if completed == ticket => {
                     self.state = RackGateState::Open;
-                    self.consecutive_deadline_misses = 0;
                     GateOutcome::WorkerResultAccepted
-                }
-                WorkerObservation::Completed(completed)
-                    if self.expired_ticket == Some(completed) =>
-                {
-                    self.expired_ticket = None;
-                    GateOutcome::UseFallback(FallbackReason::DeadlineMiss)
                 }
                 WorkerObservation::Completed(_) => {
                     self.close(FallbackReason::StaleCompletion, block_index)
@@ -153,65 +125,24 @@ impl RackGate {
                 WorkerObservation::ProtocolFault(error) => {
                     self.close(fallback_reason(error), block_index)
                 }
-                WorkerObservation::WorkerExited => {
-                    self.close(FallbackReason::WorkerExited, block_index)
-                }
             },
         }
     }
 
-    /// Falls back for an expired block and closes after three consecutive misses.
+    /// Closes this rack at a missed deadline: the abandoned slot cannot be reused, so the rack
+    /// stays latched to fallback until the control plane replaces its worker and bank.
     #[must_use]
     pub fn deadline_expired(&mut self, block_index: u64) -> GateOutcome {
         match self.state {
-            RackGateState::Awaiting { ticket, .. } => {
-                self.consecutive_deadline_misses =
-                    self.consecutive_deadline_misses.saturating_add(1);
-                self.expired_ticket = Some(ticket);
-                if self.consecutive_deadline_misses >= 3 {
-                    self.close(FallbackReason::DeadlineMiss, block_index)
-                } else {
-                    self.state = RackGateState::Open;
-                    GateOutcome::UseFallback(FallbackReason::DeadlineMiss)
-                }
-            }
             RackGateState::Closed { reason, .. } => GateOutcome::UseFallback(reason),
+            RackGateState::Awaiting { .. } => self.close(FallbackReason::DeadlineMiss, block_index),
             RackGateState::Open => self.close(FallbackReason::InvalidProtocolState, block_index),
-        }
-    }
-
-    /// Closes this rack immediately for a hard deadline failure, such as an active device
-    /// callback exhausting its completion budget. Unlike [`RackGate::deadline_expired`], no
-    /// consecutive-miss tolerance applies: the abandoned slot cannot be reused, so the rack
-    /// stays latched to fallback until the control plane replaces its worker and bank.
-    #[must_use]
-    pub fn deadline_expired_hard(&mut self, block_index: u64) -> GateOutcome {
-        match self.state {
-            RackGateState::Closed { reason, .. } => GateOutcome::UseFallback(reason),
-            RackGateState::Awaiting { ticket, .. } => {
-                self.expired_ticket = Some(ticket);
-                self.close(FallbackReason::DeadlineMiss, block_index)
-            }
-            RackGateState::Open => self.close(FallbackReason::InvalidProtocolState, block_index),
-        }
-    }
-
-    /// Closes this rack after an off-thread liveness monitor observes worker loss.
-    #[must_use]
-    pub fn worker_lost(&mut self, block_index: u64) -> GateOutcome {
-        match self.state {
-            RackGateState::Closed { reason, .. } => GateOutcome::UseFallback(reason),
-            RackGateState::Open | RackGateState::Awaiting { .. } => {
-                self.close(FallbackReason::WorkerExited, block_index)
-            }
         }
     }
 
     /// Reopens the gate after the control plane installs a fresh worker and bank.
     pub fn reset_after_replacement(&mut self) {
         self.state = RackGateState::Open;
-        self.consecutive_deadline_misses = 0;
-        self.expired_ticket = None;
     }
 
     fn close(&mut self, reason: FallbackReason, block_index: u64) -> GateOutcome {
@@ -243,5 +174,78 @@ const fn fallback_reason(error: ProtocolError) -> FallbackReason {
         | ProtocolError::UnexpectedState
         | ProtocolError::Owned
         | ProtocolError::NotOwner => FallbackReason::InvalidProtocolState,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIRST: BlockTicket = BlockTicket {
+        generation: 3,
+        sequence: 1,
+    };
+
+    #[test]
+    fn accepts_one_matching_completion_then_reopens() {
+        let mut gate = RackGate::new();
+        assert_eq!(gate.dispatch(FIRST, 10), GateOutcome::DispatchAllowed);
+        assert_eq!(
+            gate.state(),
+            RackGateState::Awaiting {
+                ticket: FIRST,
+                dispatch_block: 10,
+            }
+        );
+        assert_eq!(
+            gate.observe(WorkerObservation::Pending, 11),
+            GateOutcome::Awaiting
+        );
+        assert_eq!(
+            gate.observe(WorkerObservation::Completed(FIRST), 11),
+            GateOutcome::WorkerResultAccepted
+        );
+        assert_eq!(gate.state(), RackGateState::Open);
+        let second = BlockTicket {
+            sequence: 2,
+            ..FIRST
+        };
+        assert_eq!(gate.dispatch(second, 12), GateOutcome::DispatchAllowed);
+    }
+
+    #[test]
+    fn faults_and_misses_stay_closed_until_explicit_replacement() {
+        let mut gate = RackGate::new();
+        assert_eq!(gate.dispatch(FIRST, 30), GateOutcome::DispatchAllowed);
+        assert_eq!(
+            gate.observe(
+                WorkerObservation::ProtocolFault(ProtocolError::MalformedCompletion),
+                31,
+            ),
+            GateOutcome::UseFallback(FallbackReason::MalformedCompletion)
+        );
+        assert_eq!(
+            gate.deadline_expired(32),
+            GateOutcome::UseFallback(FallbackReason::MalformedCompletion)
+        );
+
+        gate.reset_after_replacement();
+        assert_eq!(gate.state(), RackGateState::Open);
+        assert_eq!(gate.dispatch(FIRST, 33), GateOutcome::DispatchAllowed);
+        assert_eq!(
+            gate.deadline_expired(34),
+            GateOutcome::UseFallback(FallbackReason::DeadlineMiss)
+        );
+        assert_eq!(
+            gate.state(),
+            RackGateState::Closed {
+                reason: FallbackReason::DeadlineMiss,
+                closed_block: 34,
+            }
+        );
+        assert_eq!(
+            gate.dispatch(FIRST, 35),
+            GateOutcome::UseFallback(FallbackReason::DeadlineMiss)
+        );
     }
 }

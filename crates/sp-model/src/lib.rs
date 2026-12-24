@@ -130,7 +130,6 @@ impl Session {
                     id: source.id.0.clone(),
                 });
             }
-            source.layout.validate()?;
         }
 
         let mut endpoint_ids = BTreeSet::new();
@@ -142,7 +141,6 @@ impl Session {
                     id: endpoint.id.0.clone(),
                 });
             }
-            endpoint.layout.validate()?;
         }
 
         let mut rack_ids = BTreeSet::new();
@@ -332,31 +330,17 @@ impl Session {
         Ok(())
     }
 
-    /// Validates the subset of the model that the personal alpha can persist or activate.
-    ///
-    /// The generic model remains able to describe future topologies, while session-package
-    /// persistence must reject them before they can reach a live renderer.
+    /// Validates a model that is saved or activated: [`Self::validate`], and no rack may need a
+    /// channel conversion that its session does not route.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError`] when the model is invalid or requests parallel routing,
-    /// a non-mono/stereo layout, or an unsupported source-to-endpoint conversion.
+    /// Returns [`ValidationError`] when the model is invalid or requests an unsupported
+    /// source-to-endpoint conversion.
     pub fn validate_for_alpha(&self) -> Result<(), ValidationError> {
         self.validate()?;
 
-        for source in &self.sources {
-            source.layout.validate_for_alpha()?;
-        }
-        for endpoint in &self.endpoints {
-            endpoint.layout.validate_for_alpha()?;
-        }
         for rack in &self.racks {
-            if rack.topology != RackTopology::Serial {
-                return Err(ValidationError::UnsupportedRackTopology {
-                    topology: rack.topology,
-                });
-            }
-
             let source = self
                 .sources
                 .iter()
@@ -573,8 +557,6 @@ pub enum RackTopology {
     /// Process slots in a single serial chain.
     #[default]
     Serial,
-    /// Process slots as parallel branches and sum their output.
-    Parallel,
 }
 
 /// A plug-in instance in a rack.
@@ -1178,11 +1160,6 @@ pub enum ChannelLayout {
     Mono,
     /// Two discrete channels.
     Stereo,
-    /// An explicitly-sized discrete layout.
-    Discrete {
-        /// Number of channels.
-        channels: u8,
-    },
 }
 
 impl ChannelLayout {
@@ -1192,27 +1169,7 @@ impl ChannelLayout {
         match self {
             Self::Mono => 1,
             Self::Stereo => 2,
-            Self::Discrete { channels } => *channels,
         }
-    }
-
-    fn validate(&self) -> Result<(), ValidationError> {
-        if self.channels() == 0 || self.channels() > 64 {
-            return Err(ValidationError::InvalidChannelCount {
-                channels: self.channels(),
-            });
-        }
-        Ok(())
-    }
-
-    fn validate_for_alpha(&self) -> Result<(), ValidationError> {
-        self.validate()?;
-        if matches!(self, Self::Discrete { .. }) {
-            return Err(ValidationError::UnsupportedChannelLayout {
-                layout: self.clone(),
-            });
-        }
-        Ok(())
     }
 }
 
@@ -1365,18 +1322,6 @@ pub enum ValidationError {
         /// Version supported by this crate.
         supported: u32,
     },
-    /// A persisted rack requests a topology that the personal alpha does not implement.
-    #[error("rack topology {topology:?} is not supported by the personal alpha")]
-    UnsupportedRackTopology {
-        /// Topology requested by the rack.
-        topology: RackTopology,
-    },
-    /// A persisted source or endpoint requests a layout that the personal alpha does not implement.
-    #[error("channel layout {layout:?} is not supported by the personal alpha")]
-    UnsupportedChannelLayout {
-        /// Layout requested by the model.
-        layout: ChannelLayout,
-    },
     /// A persisted rack would require a channel conversion the personal alpha does not implement.
     #[error(
         "rack {rack_id:?} connects {source_layout:?} source channels to {endpoint_layout:?} endpoint channels"
@@ -1442,12 +1387,6 @@ pub enum ValidationError {
     InvalidGain {
         /// Invalid gain.
         value: f32,
-    },
-    /// A channel layout declares an unsupported channel count.
-    #[error("channel count {channels} must be between 1 and 64")]
-    InvalidChannelCount {
-        /// Invalid channel count.
-        channels: u8,
     },
     /// MIDI channel is not in the one-based range 1 through 16.
     #[error("MIDI channel {channel} must be between 1 and 16")]

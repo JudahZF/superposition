@@ -19,11 +19,13 @@
 use std::{
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
-use sp_audio_io::RackSharedMemoryDispatcher;
+use sp_audio_io::{RackAutomationEvents, RackSharedMemoryDispatcher};
+use sp_engine::{MAX_MIX_FRAMES, MIX_CHANNELS};
 use sp_protocol::{
     control::{
         BankIdentity, ControlOperation, ControlResponseStatus, ControlTarget, RackIdentity,
@@ -31,7 +33,8 @@ use sp_protocol::{
     },
     payload::{ControlPayloadCodec, PluginSlotConfiguration, RackTopology},
 };
-use sp_shared_memory_os::{MonotonicClock, SharedMemoryRegion};
+use sp_shared_memory::MAX_RACKS;
+use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal, SharedMemoryRegion};
 use sp_supervisor::{
     HelperKind, HelperLaunch, PluginCatalog, PluginPlatform, PrivateDisplay, ProcessSupervisor,
     Scanner, WorkerControlLaunch, WorkerControlSession, discover_windows_vst3_bundles,
@@ -221,11 +224,23 @@ fn windows_plugin_scans_processes_and_opens_its_editor_under_wine() {
     assert_eq!(rebuilt.status(), ControlResponseStatus::Ok, "{rebuilt:?}");
 
     // Audio: the pipelined dispatcher at 128 frames / 48 kHz, paced like a device callback.
-    let mut dispatcher = RackSharedMemoryDispatcher::new_indexed(vec![(
+    let mut dispatcher = RackSharedMemoryDispatcher::with_rack_banks(vec![(
         0,
-        SharedMemoryRegion::open(bank.name()).expect("callback mapping"),
+        [
+            SharedMemoryRegion::open(bank.name()).expect("callback mapping"),
+            SharedMemoryRegion::create(bank.generation() + 1).expect("replacement mapping"),
+        ],
+        0,
+        Arc::new(RackRecoverySignal::new()),
     )])
     .expect("dispatcher");
+    let automation: Box<[_; MAX_RACKS]> = vec![RackAutomationEvents::new(); MAX_RACKS]
+        .try_into()
+        .ok()
+        .expect("one entry per rack");
+    let mut inputs: Box<[_; MAX_RACKS]> = vec![[0.0_f32; MAX_MIX_FRAMES * MIX_CHANNELS]; MAX_RACKS]
+        .try_into()
+        .expect("one input per rack");
     assert!(dispatcher.set_pipelined(0, true));
     let timing = SharedMemoryRegion::open(bank.name()).expect("timing mapping");
     let clock = MonotonicClock::new().unwrap();
@@ -252,7 +267,15 @@ fn windows_plugin_scans_processes_and_opens_its_editor_under_wine() {
                 ));
             }
         }
-        dispatcher.process_block(&input, &[], FRAMES, period * 3 / 4);
+        inputs[0][..input.len()].copy_from_slice(&input);
+        dispatcher.process_block_with_rack_inputs(
+            &inputs,
+            None,
+            &[],
+            &automation,
+            FRAMES,
+            period * 3 / 4,
+        );
         next += period;
         thread::sleep(next.saturating_duration_since(Instant::now()));
     }

@@ -8,17 +8,15 @@ mod desktop;
 mod doctor;
 #[cfg(target_os = "linux")]
 mod editor_display;
-#[cfg(audio_backend)]
 mod engine;
 mod headless;
 mod host;
 mod maintenance;
 #[cfg(test)]
 mod maintenance_tests;
-#[cfg(audio_backend)]
 mod platform_audio;
 mod remote;
-#[cfg(all(test, target_os = "linux", audio_backend))]
+#[cfg(all(test, target_os = "linux"))]
 mod wine_tests;
 
 use std::{
@@ -149,6 +147,8 @@ pub(crate) struct ProductRuntime {
     /// Racks with an outstanding native-editor control request.
     editor_requests: BTreeSet<usize>,
     diagnostics: Vec<String>,
+    /// The generation of the newest rack this runtime started.
+    generation: u64,
     pending_parameter_updates: BTreeMap<(usize, usize, u32), MirroredParameterUpdate>,
     maintenance_events_tx: Sender<maintenance::Event>,
     maintenance_events_rx: Receiver<maintenance::Event>,
@@ -349,7 +349,6 @@ struct RetainedWorker {
     recovery_failed: bool,
     recovery_recorded: bool,
     restart_budget: RestartBudget,
-    suspected_slot: Option<usize>,
     latency_samples: u32,
     restart_flags: u32,
     parameter_mirror_incomplete: bool,
@@ -823,6 +822,7 @@ impl ProductRuntime {
             workers: BTreeMap::new(),
             editor_requests: BTreeSet::new(),
             diagnostics,
+            generation: 0,
             pending_parameter_updates: BTreeMap::new(),
             maintenance_events_tx,
             maintenance_events_rx,
@@ -1180,7 +1180,6 @@ impl ProductRuntime {
         self.poll_inner(None);
     }
 
-    #[cfg(audio_backend)]
     pub(crate) fn poll_with_stopped_dispatcher(
         &mut self,
         access: Option<&sp_audio_io::StoppedRecoveryAccess<'_>>,
@@ -1199,7 +1198,6 @@ impl ProductRuntime {
         }
         for worker in self.workers.values_mut() {
             if worker.recovery.state() == RackRecoveryState::Idle
-                && worker.maintenance.is_some()
                 && worker
                     .maintenance
                     .as_ref()
@@ -1689,29 +1687,17 @@ impl ProductRuntime {
             // instead (`poll_mixed_restarts`).
             if worker.maintenance.is_some()
                 || !worker.segments.is_empty()
-                || worker
-                    .maintenance
-                    .as_ref()
-                    .is_some_and(|maintenance| maintenance.failed)
                 || worker.recovery_failed
                 || worker.recovery.state() != RackRecoveryState::Idle
                 || self.editor_requests.contains(&rack_index)
             {
                 continue;
             }
-            let Some(session) = worker.session.as_mut() else {
-                continue;
-            };
-            let bank_index = worker.active_bank_index;
-            let bank = &worker.banks[bank_index];
-            let target = session.client_mut().target();
-            if usize::from(target.rack().index()) != worker.wire_index
-                || target.rack().generation() != bank.generation()
-                || usize::from(target.bank().index()) != bank_index
-                || target.bank().generation() != bank.generation()
-            {
+            if worker.session.is_none() {
                 continue;
             }
+            let bank_index = worker.active_bank_index;
+            let bank = &worker.banks[bank_index];
             let mut flags = 0;
             let mut requests = Vec::new();
             for (slot_index, cursor) in worker.restart_cursors.iter_mut().enumerate() {
@@ -1767,19 +1753,11 @@ impl ProductRuntime {
         let pending = &mut self.pending_parameter_updates;
         let mut incomplete_racks = Vec::new();
         for (&rack_index, worker) in &mut self.workers {
-            let Some(session) = worker.session.as_mut() else {
-                continue;
-            };
-            let bank_index = worker.active_bank_index;
-            let bank = &worker.banks[bank_index];
-            let target = session.client_mut().target();
-            if usize::from(target.rack().index()) != worker.wire_index
-                || target.rack().generation() != bank.generation()
-                || usize::from(target.bank().index()) != bank_index
-                || target.bank().generation() != bank.generation()
-            {
+            if worker.session.is_none() {
                 continue;
             }
+            let bank_index = worker.active_bank_index;
+            let bank = &worker.banks[bank_index];
             for slot_index in 0..worker.rack.slots.len() {
                 if worker.loaded_slots.get(slot_index) != Some(&true) {
                     continue;
@@ -1915,7 +1893,8 @@ impl ProductRuntime {
             ));
             return Ok(None);
         };
-        let generation = self.next_generation(rack_index);
+        self.generation += 1;
+        let generation = self.generation;
         // Later segments start first, last to first: a worker links onward before anything
         // links to it.
         let mut segments = Vec::with_capacity(later.len());
@@ -1939,7 +1918,6 @@ impl ProductRuntime {
                 &banks[0],
                 0,
                 generation,
-                None,
             )
             .map(|launched| (banks, launched))
         });
@@ -1972,7 +1950,6 @@ impl ProductRuntime {
             recovery_failed: false,
             recovery_recorded: false,
             restart_budget: RestartBudget::default(),
-            suspected_slot: None,
             latency_samples: 0,
             restart_flags: 0,
             parameter_mirror_incomplete: false,
@@ -2027,7 +2004,6 @@ impl ProductRuntime {
             &banks[0],
             0,
             generation,
-            None,
         )?;
         Ok((
             ChainSegment {
@@ -2053,7 +2029,6 @@ impl ProductRuntime {
     ///
     /// The callback applies the layout at one block boundary. Workers it retires stop after
     /// [`Self::finish_live_topology`] confirms the callback no longer reads their banks.
-    #[cfg(audio_backend)]
     pub(crate) fn publish_live_topology(
         &mut self,
         control: &mut sp_audio_io::ProductControl,
@@ -2220,7 +2195,6 @@ impl ProductRuntime {
     }
 
     /// Stops workers retired by a live layout change once the callback has applied it.
-    #[cfg(audio_backend)]
     pub(crate) fn finish_live_topology(&mut self, control: &mut sp_audio_io::ProductControl) {
         if self.retiring_workers.is_empty() || !control.changes_applied() {
             return;
@@ -2319,7 +2293,6 @@ impl ProductRuntime {
         bank: &SharedMemoryRegion,
         bank_index: usize,
         generation: u64,
-        suspected_slot: Option<usize>,
     ) -> Result<LaunchedWorker, String> {
         let mut candidates = self.resolve_rack_slots(rack)?;
         candidates.truncate(slots.end);
@@ -2353,16 +2326,7 @@ impl ProductRuntime {
             .take(slots.len())
             .cloned()
             .collect();
-        let suspected_slot = suspected_slot
-            .and_then(|slot| slot.checked_sub(slots.start))
-            .filter(|slot| *slot < slots.len());
-        match configure_worker_session(
-            session,
-            &segment,
-            &candidates,
-            &saved_states,
-            suspected_slot,
-        ) {
+        match configure_worker_session(session, &segment, &candidates, &saved_states) {
             Ok(launched) => Ok(launched),
             Err(error) => {
                 let _ = self.processes.stop(process_id);
@@ -2412,7 +2376,6 @@ impl ProductRuntime {
     }
 
     /// Rebuilds one rack with its plug-ins' live states while the other racks play on.
-    #[cfg(audio_backend)]
     pub(crate) fn reload_rack_live(
         &mut self,
         control: &mut sp_audio_io::ProductControl,
@@ -3195,9 +3158,6 @@ impl ProductRuntime {
                         rack_index + 1
                     ));
                 }
-                if worker.active_bank_index >= worker.banks.len() {
-                    return Err(format!("rack {} has an invalid active bank", rack_index + 1));
-                }
                 Ok((
                     rack_index,
                     [
@@ -3238,46 +3198,13 @@ impl ProductRuntime {
             worker.recovery_failed = true;
         }
         // A missed audio deadline does not identify a faulty plug-in. Only a
-        // confirmed control health failure can quarantine or bypass a plug-in.
-        worker.suspected_slot = (kind == PluginFailureKind::WorkerHang)
-            .then(|| {
-                worker.session.as_mut().and_then(|session| {
-                    session
-                        .client_mut()
-                        .request(ControlOperation::QuerySlotAttribution, None, &[])
-                        .ok()
-                        .filter(|response| response.status() == ControlResponseStatus::Ok)
-                        .and_then(|response| {
-                            response.payload().try_into().ok().map(u64::from_le_bytes)
-                        })
-                        .and_then(|slot| usize::try_from(slot.checked_sub(1)?).ok())
-                        .filter(|&slot| slot < worker.rack.slots.len())
-                })
-            })
-            .flatten();
+        // confirmed control health failure can quarantine a plug-in.
         if kind == PluginFailureKind::WorkerHang {
-            let suspected_digest = worker.suspected_slot.and_then(|slot| {
-                worker
-                    .rack
-                    .slots
-                    .get(slot)
-                    .map(|slot| slot.plugin.fingerprint.digest.clone())
-            });
-            let fingerprint = suspected_digest
-                .as_ref()
-                .and_then(|digest| {
-                    self.scanner
-                        .catalog()
-                        .entries()
-                        .find(|entry| entry.fingerprint.digest == *digest)
-                        .map(|entry| entry.fingerprint.clone())
-                })
-                .unwrap_or_else(|| worker.fingerprint.clone());
             let _ = self
                 .scanner
                 .quarantine_mut()
                 .expect("product scanner has quarantine")
-                .record_failure(fingerprint, kind);
+                .record_failure(worker.fingerprint.clone(), kind);
         }
         self.editor_requests.remove(&rack_index);
         if restart_allowed {
@@ -3445,7 +3372,6 @@ impl ProductRuntime {
                         &segment.banks[replacement_index],
                         replacement_index,
                         generation,
-                        None,
                     )
                 });
             match launched {
@@ -3644,7 +3570,6 @@ impl ProductRuntime {
                     &worker.banks[replacement_index],
                     replacement_index,
                     generation,
-                    worker.suspected_slot,
                 )
             });
         let launched = launched.and_then(|launched| {
@@ -3663,7 +3588,6 @@ impl ProductRuntime {
         match launched {
             Ok(()) => {
                 worker.heartbeat = HeartbeatWatch::new(Instant::now());
-                worker.suspected_slot = None;
                 if worker
                     .recovery
                     .publish_replacement(replacement_index, generation)
@@ -3841,20 +3765,6 @@ impl ProductRuntime {
             .collect()
     }
 
-    fn next_generation(&self, rack_index: usize) -> u64 {
-        // A live rack is replaced only after its old session is removed, so retain a monotonically
-        // increasing identifier in the control socket namespace rather than reusing bank identity.
-        // The current worker protocol exposes no immutable target accessor on a retained session.
-        u64::try_from(
-            self.diagnostics
-                .len()
-                .saturating_add(rack_index)
-                .saturating_add(1),
-        )
-        .unwrap_or(u64::MAX)
-        .max(1)
-    }
-
     fn note(&mut self, message: String) {
         self.diagnostics.push(message);
         if self.diagnostics.len() > 32 {
@@ -3881,7 +3791,6 @@ fn configure_worker_session(
     rack: &sp_model::Rack,
     candidates: &[Option<ResolvedSlot>],
     saved_states: &[Option<CapturedPluginState>],
-    suspected_slot: Option<usize>,
 ) -> Result<LaunchedWorker, String> {
     let first = candidates
         .iter()
@@ -3984,16 +3893,6 @@ fn configure_worker_session(
         Ok::<_, String>(())
     })();
     restore?;
-    // A bypassed plug-in still processes its input, so a suspected plug-in is deactivated
-    // instead: it stays out of the chain until the rack reloads.
-    if let Some(slot) = suspected_slot {
-        request_ok(
-            &mut session,
-            ControlOperation::DeactivateSlot,
-            Some(slot_identity(slot)?),
-            &[],
-        )?;
-    }
     Ok(LaunchedWorker {
         platform: first.platform,
         fingerprint: first.fingerprint.clone(),

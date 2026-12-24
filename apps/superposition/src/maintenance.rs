@@ -133,7 +133,7 @@ fn run_inner(
     cancelled(&input.cancel)?;
     let session = WorkerControlSession::attach(process_id, pipes, &input.launch)
         .map_err(|error| format!("replacement worker connection failed: {error}"))?;
-    let mut launched = configure_worker_session(session, &rack, &input.candidates, &states, None)?;
+    let mut launched = configure_worker_session(session, &rack, &input.candidates, &states)?;
     // The worker publishes lifecycle flags between control requests. This request fences the
     // final activation before the app observes the replacement bank's startup flags.
     request_ok(

@@ -72,12 +72,6 @@ impl OutputConfig {
     pub const fn frames(self) -> BlockFrames {
         self.frames
     }
-
-    /// Returns whether this configuration permits a device format request.
-    #[must_use]
-    pub const fn allows_device_reconfiguration(self) -> bool {
-        self.allow_device_reconfiguration
-    }
 }
 
 /// `CoreAudio` device metadata with the stable identifier and directional capabilities needed to
@@ -156,20 +150,6 @@ pub struct ActiveMultiChannelDuplex<R: MultiChannelDuplexRenderer> {
 }
 
 impl<R: MultiChannelDuplexRenderer> ActiveMultiChannelDuplex<R> {
-    /// Starts a route. Distinct devices use a process-private aggregate clocked by the output.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreAudioError`] if the route is invalid or the device cannot start.
-    pub fn start(
-        route: AudioRouteConfig,
-        renderer: R,
-        allow_device_reconfiguration: bool,
-    ) -> Result<Self, CoreAudioError> {
-        Self::start_boxed(route, Box::new(renderer), allow_device_reconfiguration)
-            .map_err(|(error, _)| error)
-    }
-
     /// Starts a route with an owned renderer that can be retried after a safely retired failure.
     /// The error contains `Some(renderer)` only if native code confirms that no callback can
     /// access it. An uncertain native failure leaks the renderer and returns `None`.
@@ -239,11 +219,6 @@ impl<R: MultiChannelDuplexRenderer> ActiveMultiChannelDuplex<R> {
             route,
             last_telemetry: CallbackTelemetry::default(),
         })
-    }
-
-    /// The selected source and playback device IDs.
-    pub fn route(&self) -> &AudioRouteConfig {
-        &self.route
     }
 
     /// Takes one pending device event without waiting.

@@ -6,16 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[features]
-default = ["sdk"]
-sdk = ["sp-vst3/sdk", "sp-vst3/editor-window"]
-
 [dependencies]
 rtrb.workspace = true
 sp-protocol = { path = "../../crates/sp-protocol" }
 sp-shared-memory = { path = "../../crates/sp-shared-memory" }
 sp-shared-memory-os = { path = "../../crates/sp-shared-memory-os" }
-sp-vst3 = { path = "../../crates/sp-vst3" }
+sp-vst3 = { path = "../../crates/sp-vst3", features = ["sdk", "editor-window"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.186"

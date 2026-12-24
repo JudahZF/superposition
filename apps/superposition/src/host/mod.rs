@@ -5,7 +5,7 @@
 //! One thread owns the host ([`spawn`]). It runs [`Host::tick`] every [`TICK_INTERVAL`] and
 //! serves calls in between, so engine control never runs concurrently.
 
-#[cfg(not(audio_backend))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 compile_error!("the Superposition host needs a live audio backend (macOS or Linux)");
 
 mod api;
@@ -149,7 +149,7 @@ impl Host {
             previews: BTreeMap::new(),
             callback_load: None,
             load_sampled_at: Instant::now(),
-            audio: PlatformAudioEndpoint::new().allow_device_reconfiguration(),
+            audio: PlatformAudioEndpoint::new(),
             audio_devices,
             selected_route,
             buffer_frames: settings

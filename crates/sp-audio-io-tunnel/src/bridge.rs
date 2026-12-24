@@ -18,8 +18,8 @@ use std::thread::Thread;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 use sp_audio_io::{
-    BlockFrames, CallbackTelemetry, InterleavedStereoF32, MultiChannelDuplexF32,
-    MultiChannelDuplexRenderer, OutputRenderer, ProductRenderer, RenderDisposition,
+    BlockFrames, CallbackTelemetry, MultiChannelDuplexF32, MultiChannelDuplexRenderer,
+    ProductRenderer, RenderDisposition,
 };
 use tunnel_host::audio::{AudioApp, Block, MAX_FRAMES, from_f32, to_f32};
 
@@ -286,8 +286,6 @@ pub(crate) struct RenderStage {
     input: Consumer<f32>,
     output: Producer<f32>,
     format: SessionFormat,
-    /// Drives the legacy stereo [`OutputRenderer`] path instead of the routed duplex path.
-    stereo: bool,
     input_block: Box<[f32]>,
     output_block: Box<[f32]>,
     epoch: u64,
@@ -345,12 +343,6 @@ impl RenderStage {
 
     fn render(&mut self) -> RenderDisposition {
         let format = self.format;
-        if self.stereo {
-            return match InterleavedStereoF32::new(&mut self.output_block, format.block) {
-                Ok(output) => OutputRenderer::render(&mut *self.renderer, output),
-                Err(_) => RenderDisposition::Silence,
-            };
-        }
         let input = if format.inputs == 0 {
             &[][..]
         } else {
@@ -377,7 +369,6 @@ impl RenderStage {
 pub(crate) fn session(
     renderer: Box<ProductRenderer>,
     format: SessionFormat,
-    stereo: bool,
 ) -> (NetworkSide, RenderStage) {
     let latency = format.latency().frames as usize;
     let input_frames = latency + 2 * MAX_FRAMES;
@@ -405,7 +396,6 @@ pub(crate) fn session(
         input: input_rx,
         output: output_tx,
         format,
-        stereo,
         input_block: vec![0.0; frames * stride].into_boxed_slice(),
         output_block: vec![0.0; frames * outputs].into_boxed_slice(),
         epoch: 0,
@@ -433,18 +423,13 @@ impl std::fmt::Debug for InlineApp {
 impl InlineApp {
     /// A session of `format` around `renderer`. Allocates every buffer.
     pub fn new(renderer: Box<ProductRenderer>, format: SessionFormat) -> Self {
-        let (network, stage) = session(renderer, format, false);
+        let (network, stage) = session(renderer, format);
         Self { network, stage }
     }
 
     /// Reads the session counters while the app runs elsewhere.
     pub fn telemetry(&self) -> SessionTelemetry {
         SessionTelemetry(Arc::clone(&self.stage.shared))
-    }
-
-    /// Ends the session and gives the renderer back.
-    pub fn into_renderer(self) -> Box<ProductRenderer> {
-        self.stage.into_renderer()
     }
 }
 
@@ -605,7 +590,7 @@ mod tests {
     /// added latency. No resync happens.
     #[test]
     fn a_late_render_stage_plays_silence_and_keeps_the_alignment() {
-        let (mut network, mut stage) = session(passthrough(), FORMAT, false);
+        let (mut network, mut stage) = session(passthrough(), FORMAT);
         let mut cycles = Cycles::new();
         for cycle in 0..40 {
             let stalled = (12..16).contains(&cycle);
@@ -636,7 +621,7 @@ mod tests {
     /// stale input, the lead-in plays again and the output is aligned as before.
     #[test]
     fn an_overrun_resyncs_to_the_same_latency() {
-        let (mut network, mut stage) = session(passthrough(), FORMAT, false);
+        let (mut network, mut stage) = session(passthrough(), FORMAT);
         let mut cycles = Cycles::new();
         let mut inline = |cycles: &mut Cycles, network: &mut NetworkSide| {
             cycles.run(|block| {

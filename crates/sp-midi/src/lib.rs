@@ -9,7 +9,6 @@ use std::sync::{
 use std::time::Instant;
 
 use rtrb::{Consumer, Producer, RingBuffer};
-use sp_model::{Scene, SceneParameterTransition, SceneParameterValue};
 
 /// Maximum number of MIDI events delivered to one audio processing block.
 pub const MAX_MIDI_EVENTS_PER_BLOCK: usize = 256;
@@ -51,21 +50,6 @@ pub struct MidiEvent {
 }
 
 impl MidiEvent {
-    /// Constructs an event from a MIDI 1.0 packet.
-    ///
-    /// The supplied vector is consumed at the non-realtime API boundary. Use
-    /// [`Self::from_bytes`] from callback-adjacent code.
-    ///
-    /// # Errors
-    /// Returns [`MidiEventError`] for empty or oversized packets.
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "consuming the vector keeps this convenience API off the realtime path"
-    )]
-    pub fn new(frame_offset: u32, bytes: Vec<u8>) -> Result<Self, MidiEventError> {
-        Self::from_bytes(frame_offset, &bytes)
-    }
-
     /// Constructs an event without allocating.
     ///
     /// # Errors
@@ -212,18 +196,6 @@ impl<const CAPACITY: usize> BoundedMidiEvents<CAPACITY> {
     }
 }
 
-/// Source of timestamped MIDI packets for an engine processing block.
-pub trait MidiInput {
-    /// Drains packets currently available into preallocated block storage.
-    ///
-    /// # Errors
-    /// Returns an error when the underlying input can no longer be drained.
-    fn drain_into(
-        &mut self,
-        output: &mut BoundedMidiEvents,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
-}
-
 /// Bounded MIDI queue with a dedicated note-off lane and continuous-control coalescing.
 ///
 /// Each lane has a full block's capacity: a burst of regular controls cannot consume storage
@@ -235,8 +207,6 @@ pub struct SpscMidiQueue {
     safety_sequence: [u64; MAX_MIDI_EVENTS_PER_BLOCK],
     regular_sequence: [u64; MAX_MIDI_EVENTS_PER_BLOCK],
     next_sequence: u64,
-    rejected_count: u64,
-    coalesced_count: u64,
 }
 
 impl Default for SpscMidiQueue {
@@ -255,8 +225,6 @@ impl SpscMidiQueue {
             safety_sequence: [0; MAX_MIDI_EVENTS_PER_BLOCK],
             regular_sequence: [0; MAX_MIDI_EVENTS_PER_BLOCK],
             next_sequence: 0,
-            rejected_count: 0,
-            coalesced_count: 0,
         }
     }
 
@@ -267,7 +235,6 @@ impl SpscMidiQueue {
     /// Returns the event back when its lane is full.
     pub fn try_push(&mut self, event: MidiEvent) -> Result<(), MidiEvent> {
         if !self.can_accept(event) {
-            self.rejected_count += 1;
             return Err(event);
         }
         let sequence = self.next_sequence;
@@ -288,7 +255,6 @@ impl SpscMidiQueue {
                 .copy_within(index + 1..self.regular.len, index);
             self.regular.events[self.regular.len - 1] = event;
             self.regular_sequence[self.regular.len - 1] = sequence;
-            self.coalesced_count += 1;
             return Ok(());
         }
         self.regular_sequence[self.regular.len] = sequence;
@@ -357,16 +323,6 @@ impl SpscMidiQueue {
     pub const fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// Returns events rejected only after their appropriate protected/coalescing lane was full.
-    #[must_use]
-    pub const fn rejected_count(&self) -> u64 {
-        self.rejected_count
-    }
-    /// Returns continuous events replaced by a newer pending value.
-    #[must_use]
-    pub const fn coalesced_count(&self) -> u64 {
-        self.coalesced_count
-    }
 }
 
 /// A parameter selected by MIDI learn.
@@ -403,15 +359,6 @@ impl Default for MidiLearnTable {
 }
 
 impl MidiLearnTable {
-    /// Creates a bounded immutable snapshot. Invalid channels/controllers are ignored.
-    #[must_use]
-    pub fn from_mappings(mappings: BTreeMap<(u8, u8), MidiMappingTarget>) -> Self {
-        let mut table = Self::default();
-        for ((channel, controller), target) in mappings {
-            table = table.with_mapping(channel, controller, target);
-        }
-        table
-    }
     /// Returns the target learned for a one-based channel and controller number.
     #[must_use]
     pub fn target_for(&self, channel: u8, controller: u8) -> Option<MidiMappingTarget> {
@@ -468,11 +415,6 @@ impl MidiLearnController {
     /// Cancels the pending MIDI Learn target without changing the published table.
     pub fn cancel(&mut self) {
         self.armed = None;
-    }
-    /// Reports whether MIDI Learn is awaiting a controller event.
-    #[must_use]
-    pub const fn is_armed(&self) -> bool {
-        self.armed.is_some()
     }
     /// Learns the first CC received after arming and returns the new immutable snapshot.
     pub fn observe(&mut self, event: MidiEvent) -> Option<MidiLearnTable> {
@@ -613,7 +555,6 @@ impl RealtimeMidiPacket {
 }
 #[derive(Debug, Default)]
 struct IngressTelemetry {
-    received: AtomicU64,
     rejected: AtomicU64,
     latest_cc: AtomicU64,
 }
@@ -683,8 +624,6 @@ pub struct MidirInput {
     safety: Consumer<RealtimeMidiPacket>,
     pending: SpscMidiQueue,
     telemetry: Arc<IngressTelemetry>,
-    port: Option<MidiPortInfo>,
-    selected_port: Option<MidiPortId>,
     opened_at: Instant,
 }
 impl MidirInput {
@@ -698,8 +637,6 @@ impl MidirInput {
             safety,
             pending: SpscMidiQueue::new(),
             telemetry: Arc::new(IngressTelemetry::default()),
-            port: None,
-            selected_port: None,
             opened_at: Instant::now(),
         }
     }
@@ -733,44 +670,18 @@ impl MidirInput {
         let mut occurrences = BTreeMap::<String, usize>::new();
         let selected_port = input.ports().into_iter().find_map(|port| {
             let name = input.port_name(&port).ok()?;
-            let id = next_port_id(&mut occurrences, &name);
-            (id == *selected).then_some((port, MidiPortInfo { id, name }))
+            (next_port_id(&mut occurrences, &name) == *selected).then_some(port)
         });
-        let Some((port, info)) = selected_port else {
+        let Some(port) = selected_port else {
             self.connection = None;
-            self.port = None;
             return Err(Box::new(MidiPortOpenError::NotFound(selected.clone())));
         };
-        self.connect(input, &port, info)
-    }
-    /// Opens the first port and records its identity for later [`Self::reconnect`].
-    ///
-    /// # Errors
-    /// Returns an error when no port exists or the connection fails.
-    pub fn open_first_available(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let Some(port) = Self::enumerate_ports()?.into_iter().next() else {
-            self.connection = None;
-            self.port = None;
-            return Ok(());
-        };
-        self.open_port(&port.id)
-    }
-    /// Reopens the selected port after disconnect or device reappearance.
-    ///
-    /// # Errors
-    /// Returns an error when no port was selected or reopening fails.
-    pub fn reconnect(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let selected = self
-            .selected_port
-            .clone()
-            .ok_or(MidiPortOpenError::NoSelection)?;
-        self.open_port(&selected)
+        self.connect(input, &port)
     }
     fn connect(
         &mut self,
         input: midir::MidiInput,
         port: &midir::MidiInputPort,
-        info: MidiPortInfo,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let (mut regular_producer, regular, mut safety_producer, safety) = ingress_queues();
         let telemetry = Arc::new(IngressTelemetry::default());
@@ -789,7 +700,6 @@ impl MidirInput {
                     return;
                 };
                 next_packet_sequence = next_packet_sequence.wrapping_add(1);
-                callback_telemetry.received.fetch_add(1, Ordering::Relaxed);
                 callback_telemetry.observe_cc(message);
                 let result = if packet.into_event().is_safety_event() {
                     safety_producer.push(packet)
@@ -804,8 +714,6 @@ impl MidirInput {
         )
         // The ALSA error carries the `MidiInput`, which is not `Sync`; keep only its kind.
         .map_err(|error| error.kind().to_string())?;
-        self.selected_port = Some(info.id.clone());
-        self.port = Some(info);
         self.connection = Some(connection);
         self.regular = regular;
         self.safety = safety;
@@ -813,16 +721,6 @@ impl MidirInput {
         self.telemetry = telemetry;
         self.opened_at = Instant::now();
         Ok(())
-    }
-    /// Returns the currently open MIDI port, if the device is connected.
-    #[must_use]
-    pub fn connected_port(&self) -> Option<&MidiPortInfo> {
-        self.port.as_ref()
-    }
-    /// Returns the selected identity retained for reconnect attempts.
-    #[must_use]
-    pub fn selected_port(&self) -> Option<&MidiPortId> {
-        self.selected_port.as_ref()
     }
     /// Creates a coalescing main-thread CC observer for MIDI Learn.
     #[must_use]
@@ -832,9 +730,10 @@ impl MidirInput {
             observed: 0,
         }
     }
-    /// Moves pending ingress packets into a fixed queue in callback arrival order.
-    pub fn pump_into(&mut self, queue: &mut SpscMidiQueue) {
-        Self::pump_queues(&mut self.regular, &mut self.safety, queue);
+    /// Drains packets currently available into preallocated block storage.
+    pub fn drain_into(&mut self, output: &mut BoundedMidiEvents) {
+        Self::pump_queues(&mut self.regular, &mut self.safety, &mut self.pending);
+        self.pending.drain_into(output);
     }
     fn pump_queues(
         regular: &mut Consumer<RealtimeMidiPacket>,
@@ -885,11 +784,6 @@ impl MidirInput {
     pub fn micros_since_open(&self) -> u64 {
         u64::try_from(self.opened_at.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
-    /// Returns whether the current connection has delivered at least one packet.
-    #[must_use]
-    pub fn has_received_traffic(&self) -> bool {
-        self.telemetry.received.load(Ordering::Relaxed) > 0
-    }
     /// Returns malformed or capacity-rejected ingress packet count.
     #[must_use]
     pub fn rejected_count(&self) -> u64 {
@@ -901,28 +795,15 @@ impl Default for MidirInput {
         Self::new()
     }
 }
-impl MidiInput for MidirInput {
-    fn drain_into(
-        &mut self,
-        output: &mut BoundedMidiEvents,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Self::pump_queues(&mut self.regular, &mut self.safety, &mut self.pending);
-        self.pending.drain_into(output);
-        Ok(())
-    }
-}
-/// Failure to select or reconnect a MIDI port.
+/// Failure to select a MIDI port.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MidiPortOpenError {
-    /// Reconnect was requested before selecting any port.
-    NoSelection,
     /// The selected port is not presently available.
     NotFound(MidiPortId),
 }
 impl fmt::Display for MidiPortOpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoSelection => f.write_str("no MIDI port has been selected"),
             Self::NotFound(id) => write!(f, "MIDI port `{}` is unavailable", id.as_str()),
         }
     }
@@ -953,10 +834,6 @@ const EMPTY_SCENE_TARGET: SceneParameterTarget = SceneParameterTarget {
 pub struct SceneRampBlock {
     targets: [SceneParameterTarget; MAX_SCENE_PARAMETERS],
     len: usize,
-    /// Samples elapsed from the trigger point at this block's start.
-    pub elapsed_samples: u64,
-    /// Total ramp duration in samples.
-    pub transition_samples: u64,
 }
 impl Default for SceneRampBlock {
     fn default() -> Self {
@@ -970,8 +847,6 @@ impl SceneRampBlock {
         Self {
             targets: [EMPTY_SCENE_TARGET; MAX_SCENE_PARAMETERS],
             len: 0,
-            elapsed_samples: 0,
-            transition_samples: 0,
         }
     }
     /// Clears targets while retaining fixed backing storage.
@@ -1004,86 +879,6 @@ impl ScenePlayer {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Prepares a scene off the realtime path. The resolver must produce numeric engine addresses.
-    pub fn trigger(
-        &mut self,
-        scene: &Scene,
-        current: &[SceneParameterTarget],
-        start_sample: u64,
-        sample_rate: u32,
-        resolve: impl Fn(&SceneParameterValue) -> Option<(usize, usize, u32)>,
-    ) {
-        let mut ends = [EMPTY_SCENE_TARGET; MAX_SCENE_PARAMETERS];
-        let mut steps = [false; MAX_SCENE_PARAMETERS];
-        let mut len = 0;
-        for parameter in scene.parameter_values.iter().take(MAX_SCENE_PARAMETERS) {
-            let Some((rack_index, slot_index, parameter_id)) = resolve(parameter) else {
-                continue;
-            };
-            let end = SceneParameterTarget {
-                rack_index,
-                slot_index,
-                parameter_id,
-                value: parameter.value.get(),
-            };
-            ends[len] = end;
-            steps[len] = parameter.transition == SceneParameterTransition::Step;
-            len += 1;
-        }
-        self.trigger_targets_with_steps(
-            &ends[..len],
-            &steps[..len],
-            current,
-            scene.transition_ms,
-            start_sample,
-            sample_rate,
-        );
-    }
-
-    /// Starts a prepared numeric scene without resolving model identifiers on the realtime path.
-    pub fn trigger_targets(
-        &mut self,
-        targets: &[SceneParameterTarget],
-        current: &[SceneParameterTarget],
-        transition_ms: u32,
-        start_sample: u64,
-        sample_rate: u32,
-    ) {
-        self.trigger_targets_with_steps(
-            targets,
-            &[],
-            current,
-            transition_ms,
-            start_sample,
-            sample_rate,
-        );
-    }
-
-    /// Starts a scene with per-target step markers. Missing current values never invent zero.
-    pub fn trigger_targets_with_steps(
-        &mut self,
-        targets: &[SceneParameterTarget],
-        steps: &[bool],
-        current: &[SceneParameterTarget],
-        transition_ms: u32,
-        start_sample: u64,
-        sample_rate: u32,
-    ) {
-        self.trigger_targets_with_lookup(
-            targets,
-            steps,
-            transition_ms,
-            start_sample,
-            sample_rate,
-            |end| {
-                current
-                    .iter()
-                    .find(|value| scene_target_key(**value) == scene_target_key(end))
-                    .map(|value| value.value)
-                    .filter(|value| value.is_finite())
-            },
-        );
-    }
 
     /// Starts a scene using a sorted current-value cache for bounded callback lookup.
     pub fn trigger_targets_sorted_with_steps(
@@ -1095,40 +890,17 @@ impl ScenePlayer {
         start_sample: u64,
         sample_rate: u32,
     ) {
-        self.trigger_targets_with_lookup(
-            targets,
-            steps,
-            transition_ms,
-            start_sample,
-            sample_rate,
-            |end| {
-                current
-                    .binary_search_by_key(&scene_target_key(end), |target| {
-                        scene_target_key(*target)
-                    })
-                    .ok()
-                    .map(|index| current[index].value)
-                    .filter(|value| value.is_finite())
-            },
-        );
-    }
-
-    fn trigger_targets_with_lookup(
-        &mut self,
-        targets: &[SceneParameterTarget],
-        steps: &[bool],
-        transition_ms: u32,
-        start_sample: u64,
-        sample_rate: u32,
-        lookup: impl Fn(SceneParameterTarget) -> Option<f32>,
-    ) {
         let mut ends = [EMPTY_SCENE_TARGET; MAX_SCENE_PARAMETERS];
         let mut starts = [0.0; MAX_SCENE_PARAMETERS];
         let mut step_flags = [false; MAX_SCENE_PARAMETERS];
         let len = targets.len().min(MAX_SCENE_PARAMETERS);
         for (index, end) in targets.iter().copied().take(len).enumerate() {
             ends[index] = end;
-            let known = lookup(end);
+            let known = current
+                .binary_search_by_key(&scene_target_key(end), |target| scene_target_key(*target))
+                .ok()
+                .map(|index| current[index].value)
+                .filter(|value| value.is_finite());
             starts[index] = known.unwrap_or(end.value);
             step_flags[index] = steps.get(index).copied().unwrap_or(false) || known.is_none();
         }
@@ -1165,8 +937,6 @@ impl ScenePlayer {
         )]
         let progress = (elapsed.min(active.transition_samples) as f64
             / active.transition_samples as f64) as f32;
-        output.elapsed_samples = elapsed;
-        output.transition_samples = active.transition_samples;
         for index in 0..active.len {
             let end = active.ends[index];
             if active.steps[index] && elapsed < active.transition_samples {
@@ -1204,7 +974,10 @@ mod tests {
     use std::collections::BTreeMap;
     #[test]
     fn rejects_non_realtime_packets() {
-        assert_eq!(MidiEvent::new(0, vec![]), Err(MidiEventError::EmptyPacket));
+        assert_eq!(
+            MidiEvent::from_bytes(0, &[]),
+            Err(MidiEventError::EmptyPacket)
+        );
         assert_eq!(
             MidiEvent::from_bytes(0, &[1, 2, 3, 4]),
             Err(MidiEventError::PacketTooLong)
@@ -1227,10 +1000,7 @@ mod tests {
         queue.drain_into(&mut output);
         assert_eq!(output.as_slice()[0].message(), &[0xb0, 74, 255]);
         assert!(output.as_slice()[1].is_note_off());
-        assert_eq!(
-            queue.coalesced_count(),
-            (MAX_MIDI_EVENTS_PER_BLOCK - 1) as u64
-        );
+        assert_eq!(output.len(), 2);
     }
     #[test]
     fn channel_mode_resets_survive_regular_overflow() {
@@ -1304,7 +1074,6 @@ mod tests {
         queue.drain_into(&mut second);
         assert_eq!(second.as_slice()[0].message(), &[0x90, 60, 100]);
         assert!(queue.is_empty());
-        assert_eq!(queue.rejected_count(), 1);
     }
     #[test]
     fn input_retains_ingress_beyond_one_block_and_merges_equal_timestamps() {
@@ -1331,11 +1100,11 @@ mod tests {
             )
             .unwrap();
         let mut first = BoundedMidiEvents::new();
-        input.drain_into(&mut first).unwrap();
+        input.drain_into(&mut first);
         assert_eq!(first.len(), MAX_MIDI_EVENTS_PER_BLOCK);
         assert!(first.as_slice().last().unwrap().is_note_off());
         let mut second = BoundedMidiEvents::new();
-        input.drain_into(&mut second).unwrap();
+        input.drain_into(&mut second);
         assert_eq!(second.len(), 1);
         assert_eq!(second.as_slice()[0].message(), &[0x90, 60, 100]);
         assert_eq!(input.rejected_count(), 0);
@@ -1356,7 +1125,7 @@ mod tests {
             .push(RealtimeMidiPacket::from_message(2, 10, &[0x90, 60, 80]).unwrap())
             .unwrap();
         let mut output: BoundedMidiEvents = BoundedMidiEvents::new();
-        input.drain_into(&mut output).unwrap();
+        input.drain_into(&mut output);
         assert_eq!(
             output
                 .as_slice()
@@ -1375,9 +1144,7 @@ mod tests {
             minimum: 0.25,
             maximum: 0.75,
         };
-        let mut mappings = BTreeMap::new();
-        mappings.insert((2, 74), target);
-        let table = MidiLearnTable::from_mappings(mappings);
+        let table = MidiLearnTable::default().with_mapping(2, 74, target);
         let (mut publisher, mut receiver) = MidiMappingPublisher::new();
         publisher.publish(table).unwrap();
         let mut active = MidiLearnTable::default();
@@ -1414,44 +1181,6 @@ mod tests {
         assert_eq!(sample_offset_for_timestamp(104, 100, 2.0, 8), 2);
         assert_eq!(sample_offset_for_timestamp(200, 100, 2.0, 8), 7);
     }
-    #[test]
-    fn scene_is_sample_deterministic_and_retires() {
-        let mut player = ScenePlayer::new();
-        let scene = Scene {
-            id: sp_model::SceneId("scene".into()),
-            name: "scene".into(),
-            gains: vec![],
-            mutes: vec![],
-            rack_bypasses: vec![],
-            bypasses: vec![],
-            parameter_values: vec![SceneParameterValue {
-                rack_id: sp_model::RackId("rack".into()),
-                slot_id: sp_model::PluginInstanceId("slot".into()),
-                parameter_id: sp_model::ParameterId("parameter".into()),
-                value: sp_model::NormalizedValue::new(1.0).unwrap(),
-                transition: SceneParameterTransition::Ramp,
-            }],
-            transition_ms: 10,
-        };
-        player.trigger(
-            &scene,
-            &[SceneParameterTarget {
-                rack_index: 0,
-                slot_index: 0,
-                parameter_id: 1,
-                value: 0.0,
-            }],
-            100,
-            1_000,
-            |_| Some((0, 0, 1)),
-        );
-        let mut output = SceneRampBlock::new();
-        player.render_block(105, 1, &mut output);
-        assert!((output.targets()[0].value - 0.5).abs() < f32::EPSILON);
-        player.render_block(110, 1, &mut output);
-        assert!((output.targets()[0].value - 1.0).abs() < f32::EPSILON);
-        assert!(!player.is_active());
-    }
 
     #[test]
     fn step_parameter_waits_for_commit_and_unknown_start_never_ramps_from_zero() {
@@ -1483,43 +1212,6 @@ mod tests {
         player.render_block(10, 1, &mut block);
         assert_eq!(block.targets().len(), 2);
         assert_eq!(block.targets()[1].value.to_bits(), 1.0_f32.to_bits());
-    }
-
-    #[test]
-    fn model_scene_trigger_honors_step_transition() {
-        let scene = Scene {
-            id: sp_model::SceneId("scene".into()),
-            name: "scene".into(),
-            gains: vec![],
-            mutes: vec![],
-            rack_bypasses: vec![],
-            bypasses: vec![],
-            parameter_values: vec![SceneParameterValue {
-                rack_id: sp_model::RackId("rack".into()),
-                slot_id: sp_model::PluginInstanceId("slot".into()),
-                parameter_id: sp_model::ParameterId("parameter".into()),
-                value: sp_model::NormalizedValue::new(1.0).unwrap(),
-                transition: SceneParameterTransition::Step,
-            }],
-            transition_ms: 10,
-        };
-        let mut player = ScenePlayer::new();
-        player.trigger(
-            &scene,
-            &[SceneParameterTarget {
-                rack_index: 0,
-                slot_index: 0,
-                parameter_id: 1,
-                value: 0.2,
-            }],
-            0,
-            1_000,
-            |_| Some((0, 0, 1)),
-        );
-        let mut block = SceneRampBlock::new();
-        player.render_block(5, 1, &mut block);
-        assert!(block.targets().is_empty());
-        player.render_block(10, 1, &mut block);
-        assert_eq!(block.targets()[0].value.to_bits(), 1.0_f32.to_bits());
+        assert!(!player.is_active());
     }
 }

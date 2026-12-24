@@ -27,8 +27,8 @@ mod linux {
     };
 
     use sp_audio_io::{
-        AudioDeviceInfo, AudioEndpoint, AudioEndpointEvent, AudioFormat, AudioRouteConfig,
-        CallbackTelemetry, ProductRenderer, StoppedRecoveryAccess,
+        AudioEndpoint, AudioEndpointEvent, AudioFormat, AudioRouteConfig, CallbackTelemetry,
+        ProductRenderer, StoppedRecoveryAccess,
     };
     use sp_audio_io_linux::LinuxAudioEndpoint;
     use sp_audio_io_tunnel::{DEVICE_ID_PREFIX, TunnelAudioEndpoint, TunnelDevice};
@@ -93,10 +93,6 @@ mod linux {
             }
         }
 
-        pub(crate) const fn allow_device_reconfiguration(self) -> Self {
-            self
-        }
-
         pub(crate) fn service_stopped_recoveries(&mut self) -> Option<StoppedRecoveryAccess<'_>> {
             match &mut self.backend {
                 Backend::Jack(endpoint) => endpoint.service_stopped_recoveries(),
@@ -148,22 +144,6 @@ mod linux {
     }
 
     impl AudioEndpoint for PlatformAudioEndpoint {
-        fn enumerate_outputs(&self) -> Result<Vec<AudioDeviceInfo>, BoxError> {
-            Ok(enumerate_devices()?
-                .into_iter()
-                .filter(|device| device.capabilities.max_output_channels > 0)
-                .map(|device| device.info)
-                .collect())
-        }
-
-        fn enumerate_inputs(&self) -> Result<Vec<AudioDeviceInfo>, BoxError> {
-            Ok(enumerate_devices()?
-                .into_iter()
-                .filter(|device| device.capabilities.max_input_channels > 0)
-                .map(|device| device.info)
-                .collect())
-        }
-
         fn start_route(&mut self, route: AudioRouteConfig) -> Result<(), BoxError> {
             self.select_backend(&route)?;
             self.endpoint().start_route(route)
@@ -171,10 +151,6 @@ mod linux {
 
         fn poll_event(&mut self) -> Option<AudioEndpointEvent> {
             self.endpoint().poll_event()
-        }
-
-        fn start(&mut self, format: AudioFormat) -> Result<(), BoxError> {
-            self.endpoint().start(format)
         }
 
         fn stop(&mut self) -> Result<(), BoxError> {

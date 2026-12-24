@@ -5,20 +5,12 @@
 //! validated commands from `sp-protocol`. Keeping this seam local prevents VST3 types and mutable
 //! plug-in instances from crossing either process boundary.
 
-use std::{
-    array, fmt, mem,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
-};
+use std::{array, fmt, mem};
 
 use sp_shared_memory::{
     BlockEvent, BlockRequest, BlockSlot, MAX_CHANNELS, MAX_FRAMES, MAX_PLUGINS_PER_RACK, MidiEvent,
 };
 
-/// Sentinel used when no plug-in call is currently executing.
-pub const NO_CURRENT_SLOT: u32 = u32::MAX;
 /// Consecutive good blocks a plug-in inserted into a running chain must produce before its
 /// output is heard. A good block processed without error and produced only finite samples.
 pub const WARMUP_BLOCKS: u8 = 3;
@@ -316,23 +308,6 @@ pub trait PluginFacade {
         normalized: f64,
     ) -> Result<(), PluginRuntimeError>;
 
-    /// Returns bounded metadata for one controller parameter.
-    fn parameter_metadata(
-        &mut self,
-        _parameter_id: u32,
-    ) -> Result<sp_protocol::payload::ParameterMetadata, PluginRuntimeError> {
-        Err(PluginRuntimeError::Plugin(
-            "parameter metadata is unavailable".to_owned(),
-        ))
-    }
-
-    /// Reads the current controller value for one parameter.
-    fn read_parameter(&mut self, _parameter_id: u32) -> Result<f64, PluginRuntimeError> {
-        Err(PluginRuntimeError::Plugin(
-            "parameter reads are unavailable".to_owned(),
-        ))
-    }
-
     /// Captures opaque component and controller state separately.
     fn capture_state(&mut self) -> Result<PluginState, PluginRuntimeError>;
 
@@ -414,8 +389,6 @@ pub struct RackProcessor<P> {
     ping_a: Box<PlanarBlock>,
     ping_b: Box<PlanarBlock>,
     passthrough: Box<PlanarBlock>,
-    rack_bypassed: bool,
-    current_slot: Arc<AtomicU32>,
 }
 
 impl<P> RackProcessor<P> {
@@ -436,8 +409,6 @@ impl<P> RackProcessor<P> {
             ping_a: Box::default(),
             ping_b: Box::default(),
             passthrough: Box::default(),
-            rack_bypassed: false,
-            current_slot: Arc::new(AtomicU32::new(NO_CURRENT_SLOT)),
         }
     }
 
@@ -555,18 +526,6 @@ impl<P> RackProcessor<P> {
         Ok(())
     }
 
-    /// Changes bypass for the entire serial rack while retaining every loaded slot and state.
-    pub fn set_rack_bypassed(&mut self, bypassed: bool) {
-        self.rack_bypassed = bypassed;
-    }
-
-    /// Returns the best-effort current processing slot, if any.
-    #[must_use]
-    pub fn current_slot(&self) -> Option<usize> {
-        let current = self.current_slot.load(Ordering::Acquire);
-        (current != NO_CURRENT_SLOT).then_some(current as usize)
-    }
-
     /// Returns the occupied slot configuration, if present.
     #[must_use]
     pub fn slot_configuration(&self, slot_index: usize) -> Option<PluginSlotConfiguration> {
@@ -617,28 +576,6 @@ impl<P: PluginFacade> RackProcessor<P> {
             .set_parameter(parameter_id, normalized)
     }
 
-    /// Returns bounded metadata for one parameter on an occupied slot.
-    pub fn parameter_metadata(
-        &mut self,
-        slot_index: usize,
-        parameter_id: u32,
-    ) -> Result<sp_protocol::payload::ParameterMetadata, PluginRuntimeError> {
-        self.slot_mut(slot_index)?
-            .plugin
-            .parameter_metadata(parameter_id)
-    }
-
-    /// Reads one normalized parameter value from an occupied slot.
-    pub fn read_parameter(
-        &mut self,
-        slot_index: usize,
-        parameter_id: u32,
-    ) -> Result<f64, PluginRuntimeError> {
-        self.slot_mut(slot_index)?
-            .plugin
-            .read_parameter(parameter_id)
-    }
-
     /// Captures separate component/controller state from an occupied slot.
     ///
     /// # Errors
@@ -672,9 +609,6 @@ impl<P: PluginFacade> RackProcessor<P> {
     /// their delayed pass-through keeps each plug-in's latency.
     #[must_use]
     pub fn latency_samples(&self) -> u32 {
-        if self.rack_bypassed {
-            return 0;
-        }
         self.slots
             .iter()
             .flatten()
@@ -730,22 +664,6 @@ impl<P: PluginFacade> RackProcessor<P> {
         }
 
         self.ping_a.copy_from_slot(slot, frame_count);
-        if self.rack_bypassed {
-            for channel in 0..requested_outputs {
-                if carried_channels == 0 {
-                    self.ping_a.channels_mut()[channel][..frame_count].fill(0.0);
-                } else if channel >= carried_channels {
-                    let source = carried_channels - 1;
-                    let (before_output, output_and_after) =
-                        self.ping_a.channels_mut().split_at_mut(channel);
-                    output_and_after[0][..frame_count]
-                        .copy_from_slice(&before_output[source][..frame_count]);
-                }
-            }
-            self.ping_a
-                .copy_to_slot(slot, requested_outputs, frame_count);
-            return Ok(());
-        }
         for slot_index in 0..MAX_PLUGINS_PER_RACK {
             let sidechain = (request.sidechain_slots & (1 << slot_index) != 0)
                 .then_some(&slot.sidechain_audio[slot_index]);
@@ -805,9 +723,6 @@ impl<P: PluginFacade> RackProcessor<P> {
             frame_count,
         )?;
         self.ping_b.clear(frame_count);
-        let current_slot =
-            u32::try_from(slot_index).map_err(|_| PluginRuntimeError::InvalidSlot)?;
-        self.current_slot.store(current_slot, Ordering::Release);
         let result = plugin_slot.plugin.process(
             &self.ping_a,
             &mut self.ping_b,
@@ -824,7 +739,6 @@ impl<P: PluginFacade> RackProcessor<P> {
                 automation_events,
             },
         );
-        self.current_slot.store(NO_CURRENT_SLOT, Ordering::Release);
         let usable = if heard {
             result?;
             true
@@ -997,7 +911,7 @@ mod tests {
         let mut slot = BlockSlot::new();
         slot.input_audio[0][0] = 0.25;
         slot.input_audio[1][0] = -0.5;
-        slot.publish_request(
+        slot.publish_timed_request_at(
             BlockTicket {
                 generation: 1,
                 sequence: 1,
@@ -1011,6 +925,8 @@ mod tests {
                 flags: 0,
                 sidechain_slots: 0,
             },
+            1,
+            0,
         )
         .expect("valid fixed request");
         slot
@@ -1021,7 +937,7 @@ mod tests {
         slot.input_audio[0][0] = 0.25;
         slot.input_audio[1][0] = -0.5;
         slot.events[0] = event;
-        slot.publish_request(
+        slot.publish_timed_request_at(
             BlockTicket {
                 generation: 1,
                 sequence: 1,
@@ -1035,6 +951,8 @@ mod tests {
                 flags: 0,
                 sidechain_slots: 0,
             },
+            1,
+            0,
         )
         .expect("valid event request");
         slot
@@ -1075,7 +993,6 @@ mod tests {
 
         assert!((slot.output_audio[0][0] - 0.25).abs() < f32::EPSILON);
         assert!((slot.output_audio[1][0] + 0.5).abs() < f32::EPSILON);
-        assert_eq!(processor.current_slot(), None);
     }
 
     #[test]
@@ -1108,7 +1025,7 @@ mod tests {
             let mut slot = BlockSlot::new();
             slot.sidechain_audio[0][0][0] = 0.5;
             slot.sidechain_audio[1][0][0] = 0.75;
-            slot.publish_request(
+            slot.publish_timed_request_at(
                 BlockTicket {
                     generation: 1,
                     sequence: 1,
@@ -1122,6 +1039,8 @@ mod tests {
                     flags: 0,
                     sidechain_slots,
                 },
+                1,
+                0,
             )
             .expect("valid sidechain request");
             processor.process_block(&mut slot).expect("processing");
@@ -1347,7 +1266,6 @@ mod tests {
             rack
         };
         time_racks("FakePlugin", fake(), single_slot(fake()));
-        #[cfg(feature = "sdk")]
         for bundle in std::env::var("SP_BENCH_VST3")
             .unwrap_or_default()
             .split(':')
@@ -1414,7 +1332,7 @@ mod tests {
                         *sample = (frame as f32 * 0.05).sin() * 0.5;
                     }
                     slot.input_audio[1] = slot.input_audio[0].map(|sample| -sample);
-                    slot.publish_request(
+                    slot.publish_timed_request_at(
                         BlockTicket {
                             generation: 1,
                             sequence: 1,
@@ -1428,6 +1346,8 @@ mod tests {
                             flags: 0,
                             sidechain_slots: 0,
                         },
+                        1,
+                        0,
                     )
                     .expect("bench request");
                     for _ in 0..WARMUP {

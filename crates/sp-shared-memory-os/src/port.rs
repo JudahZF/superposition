@@ -245,7 +245,7 @@ mod host {
             .try_into()
             .map_err(|_| io::Error::other("a VM port has two banks"))?;
         // SAFETY: no worker uses either bank (this function's contract).
-        unsafe { MappedRackBanks::from_regions(active, inactive) }
+        unsafe { MappedRackBanks::from_indexed_regions([active, inactive], 0) }
     }
 
     /// Attaches to bank `bank` of a port region that a host has written, as a guest worker

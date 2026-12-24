@@ -102,7 +102,6 @@ fn retain_state(directory: &Path, label: &str, state: &CapturedPluginState) {
     reason = "one opt-in real-worker lifecycle keeps setup, transitions, and evidence together"
 )]
 fn planned_maintenance_preserves_state_and_other_rack() {
-    assert_eq!(required_env("SUPERPOSITION_MAINTENANCE_CHECK"), "1");
     let session_path = approved_temp_path(Path::new(&required_env(
         "SUPERPOSITION_MAINTENANCE_SESSION",
     )));

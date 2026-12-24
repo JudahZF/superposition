@@ -61,8 +61,7 @@ impl Hop {
     /// Derives a segment's hop from its request's publication tick and deadline offset.
     ///
     /// The read deadline is `published_tick + deadline_offset_ticks`, or one block period after
-    /// `published_tick` when the offset is zero (untimed). An untimed request without a
-    /// publication tick (zero) starts now. The hop margin is an eighth of the block period and
+    /// `published_tick` when the offset is zero. The hop margin is an eighth of the block period and
     /// at least [`MIN_HOP_MARGIN`].
     #[must_use]
     pub fn derive(
@@ -72,11 +71,6 @@ impl Hop {
         frames: usize,
         sample_rate: u32,
     ) -> Self {
-        let origin = if published_tick == 0 {
-            clock.now_ticks()
-        } else {
-            published_tick
-        };
         let period = clock.duration_to_ticks(Duration::from_nanos(
             frames as u64 * 1_000_000_000 / u64::from(sample_rate.max(1)),
         ));
@@ -86,8 +80,8 @@ impl Hop {
             offset => u64::from(offset),
         };
         Self {
-            forward_tick: origin.saturating_sub(margin).max(1),
-            deadline_tick: origin.saturating_add(window).saturating_sub(margin),
+            forward_tick: published_tick.saturating_sub(margin).max(1),
+            deadline_tick: published_tick.saturating_add(window).saturating_sub(margin),
         }
     }
 }

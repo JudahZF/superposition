@@ -35,38 +35,25 @@ impl PluginCatalog {
     ///
     /// # Errors
     ///
-    /// Returns an error when the catalog is unreadable, malformed, or uses another schema.
+    /// Returns an error when the catalog is unreadable or malformed. One with another schema
+    /// version opens empty.
     pub fn open(path: impl Into<PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
         let entries = match fs::read(&path) {
             Ok(bytes) => {
                 let catalog: CatalogFile = serde_json::from_slice(&bytes).map_err(invalid_data)?;
-                match catalog.version {
-                    CATALOG_SCHEMA_VERSION => catalog.entries,
-                    // Version 2 results used stdout as the report channel. Third-party logs
-                    // could corrupt valid scans, so all derived outcomes need a fresh scan.
-                    // Leave the old file intact until the next successful atomic save.
-                    2 => BTreeMap::new(),
-                    version => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "unsupported plug-in catalog version {version}; expected {CATALOG_SCHEMA_VERSION}"
-                            ),
-                        ));
-                    }
+                if catalog.version == CATALOG_SCHEMA_VERSION {
+                    catalog.entries
+                } else {
+                    // Scan results are derived, so another version's need a fresh scan. Leave
+                    // its file intact until the next successful atomic save.
+                    BTreeMap::new()
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(error) => return Err(error),
         };
         Ok(Self { path, entries })
-    }
-
-    /// Returns the persisted catalog location.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     /// Returns a cached result only when its content fingerprint still matches.
@@ -91,11 +78,6 @@ impl PluginCatalog {
     /// Inserts or replaces one canonical bundle result.
     pub fn insert(&mut self, scan: CachedScan) {
         self.entries.insert(scan.bundle.clone(), scan);
-    }
-
-    /// Removes one canonical bundle result and returns it when present.
-    pub fn remove(&mut self, bundle: &Path) -> Option<CachedScan> {
-        self.entries.remove(bundle)
     }
 
     /// Removes all cataloged results without writing the replacement automatically.

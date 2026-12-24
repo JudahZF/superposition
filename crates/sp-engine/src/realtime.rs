@@ -1,6 +1,6 @@
 //! Allocation-free product realtime mix path.
 //!
-//! Construction and graph staging may allocate. [`RealtimeRackMixer::render_block`] is a
+//! Construction and graph staging may allocate. [`RealtimeRackMixer::render_routed_block`] is a
 //! fixed-capacity callback operation: it does not allocate, lock, or perform control IPC.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -8,14 +8,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use sp_model::{MAX_RACKS, PhysicalChannels};
 use sp_rack_lane::{FaderBlock, FaderSettings, LaneFader, LaneFallback, LaneLayout};
 pub use sp_rack_lane::{
-    JOIN_FADE_FRAMES, MAX_DRY_DELAY_FRAMES, MAX_TRANSITION_FRAMES, MIN_TRANSITION_FRAMES,
-    WET_RECOVERY_BLOCKS,
+    JOIN_FADE_FRAMES, MAX_DRY_DELAY_FRAMES, MIN_TRANSITION_FRAMES, WET_RECOVERY_BLOCKS,
 };
 
 use crate::{
-    BlockActivation, DryDelayError, FallbackAudio, FallbackReason, GateOutcome, GraphArena,
-    LiveBlockPlanner, PreparedChannelLayout, PreparedGraph, PreparedSidechain, PreparedSlot,
-    RackBlockAction,
+    BlockActivation, FallbackAudio, FallbackReason, GateOutcome, GraphArena, LiveBlockPlanner,
+    PreparedChannelLayout, PreparedGraph, PreparedSidechain, PreparedSlot, RackBlockAction,
 };
 
 /// Maximum frames supported by the product mixer (256-frame mode): one lane block.
@@ -153,7 +151,6 @@ pub struct RealtimeRackMixer {
     rack_output_frames: [usize; MAX_RACKS],
     rack_meters: [AtomicMeter; MAX_RACKS],
     output_meter: AtomicMeter,
-    transition_frames: usize,
 }
 
 impl RealtimeRackMixer {
@@ -175,16 +172,6 @@ impl RealtimeRackMixer {
             rack_output_frames: [0; MAX_RACKS],
             rack_meters: std::array::from_fn(|_| AtomicMeter::new()),
             output_meter: AtomicMeter::new(),
-            transition_frames: MIN_TRANSITION_FRAMES,
-        }
-    }
-
-    /// Stages a replacement graph for activation at the next block boundary.
-    pub fn stage_graph(&mut self, graph: PreparedGraph) {
-        let rack_count = graph.rack_count();
-        self.arena.stage(graph);
-        for index in 0..rack_count {
-            self.planner.set_dry_delay_available(index, true);
         }
     }
 
@@ -219,11 +206,6 @@ impl RealtimeRackMixer {
             self.rack_output_frames[index] = 0;
         }
         self.arena.stage(graph);
-    }
-
-    /// Sets the fixed wet/dry transition length. Values are clamped to 64--128 frames.
-    pub fn set_transition_frames(&mut self, frames: usize) {
-        self.transition_frames = frames.clamp(MIN_TRANSITION_FRAMES, MAX_TRANSITION_FRAMES);
     }
 
     /// Selects delayed dry fallback for compatible effects or silence for instruments.
@@ -403,8 +385,6 @@ impl RealtimeRackMixer {
         output_channels: usize,
         frames: usize,
     ) -> Result<BlockActivation, MixError> {
-        #[cfg(test)]
-        let _guard = realtime_allocation_guard::Operation::enter();
         if frames == 0 || frames > MAX_MIX_FRAMES {
             return Err(MixError::FrameCount { frames });
         }
@@ -478,53 +458,6 @@ impl RealtimeRackMixer {
         Ok(activation)
     }
 
-    /// Activates any staged graph and mixes rack contributions into `output`.
-    ///
-    /// # Errors
-    /// Returns [`MixError`] for unsupported frame counts or undersized buffers.
-    ///
-    /// # Panics
-    /// Panics only if the active prepared graph misreports its own rack count.
-    pub fn render_block(
-        &mut self,
-        input: &[f32],
-        sources: &[RackAudioSource<'_>],
-        output: &mut [f32],
-        frames: usize,
-    ) -> Result<BlockActivation, MixError> {
-        #[cfg(test)]
-        let _guard = realtime_allocation_guard::Operation::enter();
-        if frames == 0 || frames > MAX_MIX_FRAMES {
-            return Err(MixError::FrameCount { frames });
-        }
-        let samples = frames
-            .checked_mul(MIX_CHANNELS)
-            .ok_or(MixError::BufferLength)?;
-        if input.len() < samples || output.len() < samples {
-            return Err(MixError::BufferLength);
-        }
-        let activation = self.arena.activate_audio_thread().activate_block();
-        let rack_count = self.arena.active_graph().rack_count();
-        output[..samples].fill(0.0);
-        for rack_index in 0..rack_count {
-            let rack = *self
-                .arena
-                .active_graph()
-                .rack(rack_index)
-                .expect("prepared active rack");
-            self.render_lane(rack_index, &rack, input, sources, frames);
-            let post_fader = self.capture_rack_output(rack_index, frames);
-            for (out, sample) in output[..samples].iter_mut().zip(post_fader) {
-                *out += *sample;
-            }
-            let snapshot = stereo_meter::<false>(post_fader, frames);
-            self.rack_meters[rack_index].publish(snapshot);
-        }
-        self.output_meter
-            .publish(stereo_meter::<false>(&output[..samples], frames));
-        Ok(activation)
-    }
-
     /// Applies the rack's gain (zero when muted) to its rendered lane, once per sample, and
     /// keeps the result for the mix, the rack meter, and next block's rack-output sidechains.
     fn capture_rack_output(&mut self, rack_index: usize, frames: usize) -> &[f32] {
@@ -575,7 +508,6 @@ impl RealtimeRackMixer {
                 bypassed: settings.bypassed,
                 latency_frames: settings.latency_frames,
                 dry_fallback: self.planner.dry_delay_available(rack_index),
-                transition_frames: self.transition_frames,
             },
             &mut self.scratch,
         );
@@ -871,7 +803,7 @@ fn physical_output_meter(samples: &[f32], channels: usize, frames: usize) -> Rac
     RackMeterSnapshot { peak, rms, clipped }
 }
 
-/// Errors from [`RealtimeRackMixer::render_block`].
+/// Errors from [`RealtimeRackMixer::render_routed_block`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MixError {
     /// A selected physical channel does not exist on the opened device.
@@ -903,8 +835,6 @@ pub enum MixError {
     },
     /// An input, output, or wet buffer cannot represent the requested block.
     BufferLength,
-    /// The prepared dry-delay geometry is invalid.
-    DryDelay(DryDelayError),
 }
 impl std::fmt::Display for MixError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -932,42 +862,10 @@ impl std::fmt::Display for MixError {
             ),
             Self::FrameCount { frames } => write!(formatter, "unsupported frame count {frames}"),
             Self::BufferLength => formatter.write_str("mix buffer length mismatch"),
-            Self::DryDelay(error) => write!(formatter, "dry delay error: {error}"),
         }
     }
 }
 impl std::error::Error for MixError {}
-
-/// Test-only scope instrumentation for allocation-guard harnesses. A test allocator can query
-/// [`is_active`] and fail immediately if it services an allocation during renderer/mixer work.
-#[cfg(test)]
-pub mod realtime_allocation_guard {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-    pub struct Operation;
-    impl Operation {
-        pub(crate) fn enter() -> Self {
-            ACTIVE.fetch_add(1, Ordering::SeqCst);
-            Self
-        }
-    }
-    impl Drop for Operation {
-        fn drop(&mut self) {
-            ACTIVE.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-    #[must_use]
-    pub fn is_active() -> bool {
-        ACTIVE.load(Ordering::SeqCst) != 0
-    }
-
-    #[test]
-    fn reports_scope_activity() {
-        assert!(!is_active());
-        let _operation = Operation::enter();
-        assert!(is_active());
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -988,6 +886,23 @@ mod tests {
             .into_boxed_slice()
             .try_into()
             .expect("one input per rack")
+    }
+
+    /// Renders one stereo block with the same input for every rack.
+    fn render(
+        mixer: &mut RealtimeRackMixer,
+        input: &[f32],
+        sources: &[RackAudioSource<'_>],
+        output: &mut [f32],
+        frames: usize,
+    ) {
+        let mut inputs = rack_inputs(0.0);
+        for rack in inputs.iter_mut() {
+            rack[..input.len()].copy_from_slice(input);
+        }
+        mixer
+            .render_routed_block(&inputs, sources, output, MIX_CHANNELS, frames)
+            .unwrap();
     }
 
     fn session(layout: ChannelLayout, endpoint_layout: ChannelLayout) -> Session {
@@ -1016,6 +931,13 @@ mod tests {
         s
     }
     #[test]
+    fn an_invalid_session_is_refused() {
+        let mut invalid = session(ChannelLayout::Stereo, ChannelLayout::Stereo);
+        invalid.racks[0].endpoint_id = EndpointId("missing".into());
+        assert!(PreparedGraph::compile(&invalid).is_err());
+    }
+
+    #[test]
     fn live_topology_keeps_continuing_racks_and_fades_in_new_ones() {
         use super::{MixerLane, RackSettings};
         let mut three = session(ChannelLayout::Stereo, ChannelLayout::Stereo);
@@ -1032,7 +954,7 @@ mod tests {
         let input = [1.0_f32; 128 * MIX_CHANNELS];
         let mut output = [0.0_f32; 128 * MIX_CHANNELS];
         for _ in 0..4 {
-            mixer.render_block(&input, &[], &mut output, 128).unwrap();
+            render(&mut mixer, &input, &[], &mut output, 128);
         }
         assert!((output[254] - 0.875).abs() < 1e-6, "three racks summed");
 
@@ -1063,7 +985,7 @@ mod tests {
             0.125_f32.to_bits()
         );
 
-        mixer.render_block(&input, &[], &mut output, 128).unwrap();
+        render(&mut mixer, &input, &[], &mut output, 128);
         // Continuing racks play at full level on the first block; the new rack fades in.
         assert!(
             (output[0] - 0.625).abs() < 1e-6,
@@ -1071,7 +993,7 @@ mod tests {
         );
         assert!(output[254] > 0.625 && output[254] <= 1.625);
         for _ in 0..2 {
-            mixer.render_block(&input, &[], &mut output, 128).unwrap();
+            render(&mut mixer, &input, &[], &mut output, 128);
         }
         assert!(
             (output[254] - 1.625).abs() < 1e-6,
@@ -1122,7 +1044,7 @@ mod tests {
         let mut mixer = RealtimeRackMixer::new(graph);
         let frames = 128;
         let input = [0.5_f32; MAX_MIX_FRAMES * MIX_CHANNELS];
-        let render = |mixer: &mut RealtimeRackMixer, wet_gain: Option<f32>| {
+        let render_wet = |mixer: &mut RealtimeRackMixer, wet_gain: Option<f32>| {
             let wet = input.map(|sample| sample * wet_gain.unwrap_or(0.0));
             let sources = [wet_gain.map_or(RackAudioSource::None, |_| RackAudioSource::Wet(&wet))];
             mixer.set_gate_outcome(
@@ -1134,13 +1056,11 @@ mod tests {
                 },
             );
             let mut output = [0.0_f32; MAX_MIX_FRAMES * MIX_CHANNELS];
-            mixer
-                .render_block(&input[..frames * 2], &sources, &mut output, frames)
-                .unwrap();
+            render(mixer, &input[..frames * 2], &sources, &mut output, frames);
             output
         };
         for _ in 0..8 {
-            render(&mut mixer, Some(0.3));
+            render_wet(&mut mixer, Some(0.3));
         }
         let mut lanes = [MixerLane::FRESH; sp_model::MAX_RACKS];
         lanes[0] = MixerLane {
@@ -1162,11 +1082,11 @@ mod tests {
                     .all(|sample| (sample - to).abs() < 1e-6)
         };
         assert!(
-            fades(render(&mut mixer, None), 0.15, 0.5),
+            fades(render_wet(&mut mixer, None), 0.15, 0.5),
             "old chain fades to dry"
         );
         for _ in 1..WET_RECOVERY_BLOCKS {
-            let output = render(&mut mixer, Some(1.2));
+            let output = render_wet(&mut mixer, Some(1.2));
             assert!(
                 output[..frames * 2]
                     .iter()
@@ -1174,7 +1094,7 @@ mod tests {
             );
         }
         assert!(
-            fades(render(&mut mixer, Some(1.2)), 0.5, 0.6),
+            fades(render_wet(&mut mixer, Some(1.2)), 0.5, 0.6),
             "new chain fades in"
         );
     }
@@ -1402,22 +1322,6 @@ mod tests {
             .unwrap();
         assert!(output.iter().all(|sample| *sample == 0.0));
     }
-    #[test]
-    fn wet_mix_scales_and_sums() {
-        let graph =
-            PreparedGraph::compile(&session(ChannelLayout::Stereo, ChannelLayout::Stereo)).unwrap();
-        let mut mixer = RealtimeRackMixer::new(graph);
-        mixer.set_gate_outcome(0, GateOutcome::WorkerResultAccepted);
-        let wet = [0.5; 4];
-        let input = [0.0; 4];
-        let mut out = [0.0; 4];
-        for _ in 0..WET_RECOVERY_BLOCKS {
-            mixer
-                .render_block(&input, &[RackAudioSource::Wet(&wet)], &mut out, 2)
-                .unwrap();
-        }
-        assert!(out.iter().any(|x| *x > 0.0));
-    }
 
     #[test]
     fn dry_bypass_preserves_frame_order_and_latency() {
@@ -1427,7 +1331,7 @@ mod tests {
         mixer.set_rack_bypassed(0, true);
         let silence = [0.0; 256];
         let mut output = [0.0; 256];
-        mixer.render_block(&silence, &[], &mut output, 128).unwrap();
+        render(&mut mixer, &silence, &[], &mut output, 128);
 
         let mut input = [0.0; 256];
         for frame in 0..128 {
@@ -1435,11 +1339,11 @@ mod tests {
             input[frame * 2] = value;
             input[frame * 2 + 1] = -value;
         }
-        mixer.render_block(&input, &[], &mut output, 128).unwrap();
+        render(&mut mixer, &input, &[], &mut output, 128);
         assert_eq!(output.map(f32::to_bits), input.map(f32::to_bits));
 
         mixer.set_dry_delay_frames(0, 2);
-        mixer.render_block(&input, &[], &mut output, 128).unwrap();
+        render(&mut mixer, &input, &[], &mut output, 128);
         assert_eq!(&output[..4], &[127.0, -127.0, 128.0, -128.0]);
         assert_eq!(&output[4..], &input[..252]);
     }
@@ -1461,14 +1365,13 @@ mod tests {
                 let mut block = 0;
                 while elapsed <= delay + MAX_MIX_FRAMES {
                     let frames = block_sizes[block % block_sizes.len()];
-                    mixer
-                        .render_block(
-                            &input[..frames * MIX_CHANNELS],
-                            &[],
-                            &mut output[..frames * MIX_CHANNELS],
-                            frames,
-                        )
-                        .unwrap();
+                    render(
+                        &mut mixer,
+                        &input[..frames * MIX_CHANNELS],
+                        &[],
+                        &mut output[..frames * MIX_CHANNELS],
+                        frames,
+                    );
                     for frame in 0..frames {
                         let expected = if elapsed + frame == delay {
                             (0.75_f32, -0.5_f32)
@@ -1498,30 +1401,25 @@ mod tests {
             mixer.set_rack_bypassed(0, true);
             let input = [1.0; MAX_MIX_FRAMES * MIX_CHANNELS];
             let mut output = [0.0; MAX_MIX_FRAMES * MIX_CHANNELS];
-            mixer
-                .render_block(&input, &[], &mut output, MAX_MIX_FRAMES)
-                .unwrap();
+            render(&mut mixer, &input, &[], &mut output, MAX_MIX_FRAMES);
             assert!(output.iter().any(|sample| *sample > 0.0));
 
             mixer.set_dry_delay_frames(0, latency);
             assert_eq!(mixer.rack_settings(0).unwrap().latency_frames, latency);
-            mixer
-                .render_block(&input, &[], &mut output, MAX_MIX_FRAMES)
-                .unwrap();
+            render(&mut mixer, &input, &[], &mut output, MAX_MIX_FRAMES);
             assert!(output.iter().all(|sample| *sample == 0.0));
 
             mixer.set_rack_bypassed(0, false);
             mixer.set_gate_outcome(0, GateOutcome::WorkerResultAccepted);
             let wet = [0.5; MAX_MIX_FRAMES * MIX_CHANNELS];
             for _ in 0..WET_RECOVERY_BLOCKS {
-                mixer
-                    .render_block(
-                        &input,
-                        &[RackAudioSource::Wet(&wet)],
-                        &mut output,
-                        MAX_MIX_FRAMES,
-                    )
-                    .unwrap();
+                render(
+                    &mut mixer,
+                    &input,
+                    &[RackAudioSource::Wet(&wet)],
+                    &mut output,
+                    MAX_MIX_FRAMES,
+                );
             }
             // The wet transition starts from Dry. Its first sample must still be silent.
             assert_eq!(output[0].to_bits(), 0.0_f32.to_bits());
@@ -1543,14 +1441,19 @@ mod tests {
         }
         let mut output = [0.0; 256];
         for _ in 0..=WET_RECOVERY_BLOCKS {
-            mixer
-                .render_block(&input, &[RackAudioSource::Wet(&wet)], &mut output, 128)
-                .unwrap();
+            render(
+                &mut mixer,
+                &input,
+                &[RackAudioSource::Wet(&wet)],
+                &mut output,
+                128,
+            );
         }
         assert!(
             output
-                .iter()
-                .all(|sample| sample.to_bits() == 0.25_f32.to_bits())
+                .chunks_exact(MIX_CHANNELS)
+                .all(|frame| frame == [0.25, 0.0]),
+            "a mono rack plays its left lane on its one output channel"
         );
     }
 
@@ -1562,14 +1465,16 @@ mod tests {
         mixer.set_gate_outcome(0, GateOutcome::UseFallback(FallbackReason::DeadlineMiss));
         let input = [1.0; 2];
         let mut out = [0.0; 2];
-        mixer
-            .render_block(&input, &[RackAudioSource::None], &mut out, 1)
-            .unwrap();
+        render(&mut mixer, &input, &[RackAudioSource::None], &mut out, 1);
         mixer.set_gate_outcome(0, GateOutcome::WorkerResultAccepted);
         for _ in 0..WET_RECOVERY_BLOCKS - 1 {
-            mixer
-                .render_block(&input, &[RackAudioSource::Wet(&[0.0; 2])], &mut out, 1)
-                .unwrap();
+            render(
+                &mut mixer,
+                &input,
+                &[RackAudioSource::Wet(&[0.0; 2])],
+                &mut out,
+                1,
+            );
         }
         assert!(out[0] > 0.0);
     }
