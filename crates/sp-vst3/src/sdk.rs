@@ -21,7 +21,7 @@ use vst3_host::plugin::ParameterEditKind;
     feature = "editor-window"
 ))]
 use vst3_host::plugin::WindowHandle;
-use vst3_host::{Vst3Host, simple};
+use vst3_host::Vst3Host;
 
 use sp_model::{
     PluginBusConfiguration, PluginBusMetadata, PluginClassScanMetadata, PluginIdentity,
@@ -465,16 +465,15 @@ impl SdkPlugin {
         if !path.exists() {
             return Err(SdkError::InvalidBundle(path.display().to_string()));
         }
-        let plugin = if let Some(class_id) = class_id {
-            Vst3Host::builder()
-                .sample_rate(sample_rate_hz)
-                .block_size(block_size)
-                .input_channels(2)
-                .output_channels(2)
-                .build()?
-                .load_plugin_class(path, class_id)?
-        } else {
-            simple::load_plugin_with_settings(path, sample_rate_hz, block_size)?
+        let mut host = Vst3Host::builder()
+            .sample_rate(sample_rate_hz)
+            .block_size(block_size)
+            .input_channels(2)
+            .output_channels(2)
+            .build()?;
+        let plugin = match class_id {
+            Some(class_id) => host.load_plugin_class(path, class_id)?,
+            None => host.load_plugin(path)?,
         };
         let output_channels = plugin.output_channel_count().clamp(1, 2);
         let input_channels = plugin

@@ -9,5 +9,3 @@ pub(crate) mod parameter_changes;
 pub(crate) mod parameter_mirror;
 pub(crate) mod plugin_impl;
 pub(crate) mod utils;
-
-pub(crate) mod isolated_plugin_impl;
