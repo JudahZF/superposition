@@ -134,7 +134,7 @@ empty session.
 
 Before JSON decoding, each JSON file is limited to 8 MiB, nesting to 64 levels, an individual JSON string to 64 KiB, and JSON collection separators to 16,384. Opaque component and controller files are each limited to 32 MiB. File size is checked from metadata before reading; JSON shape is checked before serde constructs application objects. Size, metadata, ID, or model validation failures are reported without launching a plug-in.
 
-Worker control protocol version 8 transfers each state stream in chunks of at
+The worker control protocol transfers each state stream in chunks of at
 most 1,000 KiB, up to the same 32 MiB per-stream package limit. The app and its
 helpers must use the same version: every control message carries it, and a
 mismatch is rejected on the first message. One transfer is
@@ -144,9 +144,8 @@ calling the plug-in; an incomplete or rejected transfer does not change its
 state. A plug-in's own restore failure is not a transactional rollback guarantee.
 The slot remains inactive during transfer, and the desktop pauses audio for
 session saving. Capture and restore commit have finite 30-second deadlines;
-a timed-out connection cannot be reused for later commands. Version-6 apps and
-helpers must be deployed together. Version 6 accepts rack indices up to 63 (plug-in
-slots stay at 8). Version 5 added `CaptureEditorPreview`: the
+a timed-out connection cannot be reused for later commands. Rack indices go up to 63
+and plug-in slots up to 7. For `CaptureEditorPreview` the
 host sends the picture sequence it holds. The worker answers from its stored
 pictures with a 29-byte descriptor: sequence, capture time, PNG length, whether
 the editor is open, and a live-capture transfer ID when its picture differs. The
@@ -160,7 +159,7 @@ batches of 1–128 IDs; replies must match the requested IDs and contain finite
 normalized values. This avoids one socket round trip per parameter before an
 engine restart or save. The on-disk session format is unchanged.
 
-Package and document schemas migrate independently through explicit, directional one-version steps. Readers may migrate an older supported version forward; they never attempt to read or rewrite a newer version. The document schema is version 2 and the package schema is version 1. Document migrations `0 -> 1` and `1 -> 2` are explicit; `1 -> 2` only rewrites the version, because version-1 slots have no sidechain. Readers that know only version 1 reject version-2 documents, so they never silently drop sidechains. The package keeps its explicit `0 -> 1` hook for legacy input. Unsupported forward versions fail plainly and do not fall back to an older package merely because it exists.
+The document schema is version 2 and the package schema is version 1. A version-1 document opens with only its version rewritten, because version-1 slots have no sidechain. Every other version is refused with an error, and the store does not fall back to an older package because of it. Readers that know only version 1 reject version-2 documents, so they never silently drop sidechains.
 
 ## Activation and placeholders
 
