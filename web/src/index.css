@@ -27,7 +27,7 @@
   font-display: swap;
 }
 
-/* Exact 17 Quanta approved interface tokens (brand-assets.md / tokens.rs parity) */
+/* The 17 approved interface colours: see docs/brand-assets.md. lib/tokens.ts repeats them. */
 @theme {
   --color-base: #0a0a0a;
   --color-surface: #111111;

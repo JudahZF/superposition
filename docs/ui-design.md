@@ -4,10 +4,8 @@ Status: implemented 2026-11-05. It replaces the film-strip design of 2026-09-25 
 this file's history). The style follows T3 Code's dark theme; the layout follows Waves
 SuperRack's Overview and Rack windows and its hot plug-ins panel.
 
-The code is in `apps/superposition/src/ui/`: `show.rs` (top bar, fault banner, scene bar,
-shared rack controls), `overview.rs`, `rack_view.rs`, `overlays.rs`, `setup.rs`,
-`previews.rs`, and `streamed.rs` (streamed and docked editor windows). Tokens are in
-`crates/sp-ui/src/design/`.
+The code is in `web/src/`: `views/` (overview, rack, setup), `components/` (top bar, scene bar,
+rack widgets, overlays, streamed editor windows), and `lib/tokens.ts` (fixed sizes).
 
 ## 1. Decisions
 
@@ -35,9 +33,8 @@ shared rack controls), `overview.rs`, `rack_view.rs`, `overlays.rs`, `setup.rs`,
 
 ## 2. Tokens
 
-`crates/sp-ui/src/design/tokens.rs` is the only source of colours, spacing, radii, and fixed
-sizes. [brand-assets.md](brand-assets.md) lists the 17 colours. The renderer resolves every
-value through `ui/style.rs`, and source tests fail on raw colours or literal sizes.
+The `@theme` block in `web/src/index.css` holds the colours, and [brand-assets.md](brand-assets.md)
+lists their uses. `web/src/lib/tokens.ts` holds the fixed sizes.
 
 Radii: 4 px small marks and thumbnails, 6 px controls (buttons, chips, rows, toggles),
 10 px cards and popovers, 14 px the scene bar, full for pills, dots, and scene pads.
@@ -123,7 +120,7 @@ about 1200 px wide; at 1512 px about 800 px.
   its rack unpins it. The pins are saved as `hot_plugins` (see
   [session-format.md](session-format.md)).
 
-With no racks, the view says so and offers Add rack ⌘N.
+With no racks, the view says so and offers Add rack.
 
 ## 6. Editors
 
@@ -158,7 +155,7 @@ opened them. A transparent scrim closes popovers on an outside click; modals ign
 closes the topmost overlay, in this order: a menu, popover, picker, or modal; the scene
 editor; an open editor; the fault banner; the setup page.
 
-Rack menu: Rename, Route…, Pages…, Move left ⌘←, Move right ⌘→, Remove rack…. Move
+Rack menu: Rename, Route…, Pages…, Move left, Move right, Remove rack…. Move
 items are disabled at the ends of the shown racks.
 
 Slot menu: Open editor ↩ (disabled when missing), Pin to hot plug-ins or Unpin, Bypass or
@@ -185,7 +182,7 @@ Modals: Stop the audio engine?; Remove <rack>?; Recover the last session?
 
 ## 9. Setup page
 
-Setup (⌘,) replaces the views; the top bar and scene bar stay. A 200 px tab rail (Audio,
+Setup replaces the views; the top bar and scene bar stay. A 200 px tab rail (Audio,
 MIDI, Plug-ins, Diagnostics) and a page limited to 900 px.
 
 - Audio: output and input devices, buffer size, Refresh devices. Locked with a warn note
@@ -210,17 +207,13 @@ source rack's previous block. See [realtime-safety.md](realtime-safety.md).
 
 | Keys | Action |
 | --- | --- |
-| 1–8 | recall scene |
 | ⌘S | save |
-| ⌘, | toggle the setup page |
-| ⌘N | add a rack |
 | ⌘⇧C | capture a scene |
-| ⌘← ⌘→ | move the selected rack past its shown neighbour |
 | ⌘1–⌘9 | show page 1–9 |
 | ⌘0 | show all racks |
-| ↑ ↓ | move the slot selection in the selected rack |
-| ↩ | open the selected slot in the rack view |
-| B | bypass the selected slot |
+| ↩ | in the rack view: open or close the selected slot's editor |
 | Esc | close the topmost overlay |
+
+Ctrl works in place of ⌘.
 
 Keys typed into a streamed editor go to that editor, not to these shortcuts.

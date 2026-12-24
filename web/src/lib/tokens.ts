@@ -1,5 +1,5 @@
 /**
- * Canonical Quanta / Superposition interface tokens (1:1 parity with sp-ui::design::tokens).
+ * The colours of `@theme` in index.css, for TypeScript.
  */
 export const TOKENS = {
   base: "#0A0A0A",
@@ -22,7 +22,6 @@ export const TOKENS = {
 } as const;
 
 export const SP_LAYOUT = {
-  TOP_BAR: 52,
   PAGE_RAIL: 184,
   OVERVIEW_STRIP: 124, // Exactly 13 strips fit across 1920 px (contract ui-design.md §4)
   RACK_INPUT_STRIP: 92,
@@ -30,11 +29,8 @@ export const SP_LAYOUT = {
   RACK_OUTPUT_STRIP: 116,
   RACK_HOT_RAIL: 176,
   SLOT_COUNT: 8,
-  MAX_RACKS: 64,
-  MAX_PAGES: 16,
   MAX_HOT_PLUGINS: 12,
   METER_FAULT_DB: -3.0,
-  CLIP_THRESHOLD_DB: -0.1,
 } as const;
 
 export function hexToRgb(hex: string): [number, number, number] {
