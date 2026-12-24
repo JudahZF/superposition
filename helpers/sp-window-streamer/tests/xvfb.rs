@@ -1,6 +1,6 @@
 //! End-to-end: a private Xvfb, a test window with a known pattern, the streamer binary and two
-//! protocol clients. Checks pixels, damage-only updates, input injection and control takeover,
-//! and prints idle CPU, keyframe size and change-to-pixel latency.
+//! protocol clients. Checks pixels, idle CPU, damage-only updates, input injection and control
+//! takeover.
 #![cfg(target_os = "linux")]
 // Test coordinates and colours are small constants.
 #![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -263,7 +263,7 @@ impl TestWindow {
 /// A protocol client whose reader thread decodes messages into a channel.
 struct TestClient {
     stream: UnixStream,
-    rx: mpsc::Receiver<(Instant, usize, ServerMessage)>,
+    rx: mpsc::Receiver<ServerMessage>,
     state: WindowStreamClient,
 }
 
@@ -275,7 +275,7 @@ impl TestClient {
         thread::spawn(move || {
             let mut buf = Vec::new();
             while let Ok(message) = ServerMessage::read_from(&mut reader, &mut buf) {
-                if tx.send((Instant::now(), buf.len() + 4, message)).is_err() {
+                if tx.send(message).is_err() {
                     return;
                 }
             }
@@ -297,22 +297,22 @@ impl TestClient {
         message.write_to(&mut self.stream).unwrap();
     }
 
-    /// Applies messages until `accept` returns true; returns the accepted one's arrival time.
+    /// Applies messages until `accept` returns true.
     fn wait(
         &mut self,
         what: &str,
-        mut accept: impl FnMut(&ServerMessage, &mut WindowStreamClient, usize) -> bool,
-    ) -> Instant {
+        mut accept: impl FnMut(&ServerMessage, &mut WindowStreamClient) -> bool,
+    ) {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let (at, bytes, message) = self
+            let message = self
                 .rx
                 .recv_timeout(left)
                 .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
             self.state.apply(&message).unwrap();
-            if accept(&message, &mut self.state, bytes) {
-                return at;
+            if accept(&message, &mut self.state) {
+                return;
             }
         }
     }
@@ -320,7 +320,7 @@ impl TestClient {
     /// Every message that arrives within `quiet`.
     fn drain(&mut self, quiet: Duration) -> Vec<ServerMessage> {
         let mut messages = Vec::new();
-        while let Ok((_, _, message)) = self.rx.recv_timeout(quiet) {
+        while let Ok(message) = self.rx.recv_timeout(quiet) {
             self.state.apply(&message).unwrap();
             messages.push(message);
         }
@@ -365,13 +365,13 @@ fn streams_pixels_injects_input_and_hands_over_control() {
     // Controller A joins, gets control and a keyframe that matches the pattern.
     let mut a = TestClient::connect(&socket, Role::Controller, "a");
     let mut a_id = None;
-    a.wait("welcome", |m, _, _| {
+    a.wait("welcome", |m, _| {
         if let ServerMessage::Welcome { client, .. } = m {
             a_id = Some(*client);
         }
         matches!(m, ServerMessage::Welcome { .. })
     });
-    a.wait("granted", |m, _, _| {
+    a.wait("granted", |m, _| {
         matches!(
             m,
             ServerMessage::ControlStatus {
@@ -385,13 +385,7 @@ fn streams_pixels_injects_input_and_hands_over_control() {
         a.state.window(id).is_some(),
         "window list lacks the test window"
     );
-    let mut keyframe_bytes = 0;
-    a.wait("keyframe", |m, state, bytes| {
-        if matches!(m, ServerMessage::Frame(f) if f.window == id && f.keyframe) {
-            keyframe_bytes += bytes;
-        }
-        shows(state, id, &pattern)
-    });
+    a.wait("keyframe", |_, state| shows(state, id, &pattern));
 
     // Idle: nothing changes, so the streamer must not use CPU.
     a.drain(Duration::from_millis(300));
@@ -406,10 +400,9 @@ fn streams_pixels_injects_input_and_hands_over_control() {
     // A change spanning two tiles sends exactly those two tiles.
     let change = rect(200, 130, 60, 20);
     pattern.fill(change, [0x00, 0x00, 0xff, 0]);
-    let changed_at = Instant::now();
     window.draw(&pattern, change);
     let mut tiles = BTreeSet::new();
-    let decoded_at = a.wait("partial update", |m, state, _| {
+    a.wait("partial update", |m, state| {
         if let ServerMessage::Frame(f) = m {
             tiles.extend(
                 f.tiles
@@ -433,23 +426,6 @@ fn streams_pixels_injects_input_and_hands_over_control() {
         BTreeSet::from([(192, 128, 64, 64), (256, 128, 64, 64)])
     );
 
-    eprintln!(
-        "measured: idle {idle_ticks} ticks / 3 s, keyframe {WIDTH}x{HEIGHT} {keyframe_bytes} bytes, change-to-decode {:.1} ms",
-        (decoded_at - changed_at).as_secs_f64() * 1000.0
-    );
-
-    // Isolated changes: each starts after the previous frame interval has passed.
-    let mut latencies = Vec::new();
-    for i in 0..30_u16 {
-        let square = rect(400 + (i % 5) * 64, 300, 32, 32);
-        pattern.fill(square, [(i * 8) as u8, 0x40, 0, 0]);
-        let started = Instant::now();
-        window.draw(&pattern, square);
-        latencies.push(a.wait("update", |_, state, _| shows(state, id, &pattern)) - started);
-        thread::sleep(Duration::from_millis(20));
-    }
-    latencies.sort();
-
     // A burst of 40 changes in about 160 ms is coalesced by the 60 fps cap.
     let burst = Instant::now();
     for i in 0..40_u16 {
@@ -460,7 +436,7 @@ fn streams_pixels_injects_input_and_hands_over_control() {
     }
     let burst_ms = burst.elapsed().as_millis();
     let mut frames = 0;
-    a.wait("burst end", |m, state, _| {
+    a.wait("burst end", |m, state| {
         frames += usize::from(matches!(m, ServerMessage::Frame(f) if f.window == id));
         shows(state, id, &pattern)
     });
@@ -468,12 +444,6 @@ fn streams_pixels_injects_input_and_hands_over_control() {
         (2..=burst_ms as usize / 16 + 3).contains(&frames),
         "{frames} frames for a {burst_ms} ms burst"
     );
-    eprintln!(
-        "measured: isolated change-to-decode median {:.1} ms, max {:.1} ms; 40 changes in {burst_ms} ms sent as {frames} frames",
-        latencies[latencies.len() / 2].as_secs_f64() * 1000.0,
-        latencies[latencies.len() - 1].as_secs_f64() * 1000.0
-    );
-
     // Input from the controller reaches the window at window-local coordinates.
     let click = |pressed| InputEvent::PointerButton {
         window: id,
@@ -528,12 +498,12 @@ fn streams_pixels_injects_input_and_hands_over_control() {
     // B asks for control without takeover and is denied; as a viewer it still gets pixels.
     let a_id = a_id.unwrap();
     let mut b = TestClient::connect(&socket, Role::Controller, "b");
-    b.wait("denied", |m, _, _| {
+    b.wait("denied", |m, _| {
         matches!(m, ServerMessage::ControlStatus { holder: Some(h), reason: ControlReason::Denied } if *h == a_id)
     });
-    b.wait("viewer keyframe", |_, state, _| shows(state, id, &pattern));
+    b.wait("viewer keyframe", |_, state| shows(state, id, &pattern));
     b.send(&ClientMessage::Input(InputEvent::Focus { window: id }));
-    b.wait("not controller", |m, _, _| {
+    b.wait("not controller", |m, _| {
         matches!(
             m,
             ServerMessage::Error {
@@ -547,12 +517,12 @@ fn streams_pixels_injects_input_and_hands_over_control() {
     b.send(&ClientMessage::RequestControl { takeover: true });
     let b_id = b.state.client_id().unwrap();
     let took_over = |m: &ServerMessage| matches!(m, ServerMessage::ControlStatus { holder: Some(h), reason: ControlReason::TakenOver } if *h == b_id);
-    b.wait("takeover", |m, _, _| took_over(m));
-    a.wait("taken over", |m, _, _| took_over(m));
+    b.wait("takeover", |m, _| took_over(m));
+    a.wait("taken over", |m, _| took_over(m));
     assert!(b.state.has_control() && !a.state.has_control());
     assert_eq!(a.state.controller(), Some(b_id));
     a.send(&ClientMessage::Input(InputEvent::Focus { window: id }));
-    a.wait("not controller", |m, _, _| {
+    a.wait("not controller", |m, _| {
         matches!(
             m,
             ServerMessage::Error {
@@ -565,7 +535,7 @@ fn streams_pixels_injects_input_and_hands_over_control() {
     // An override-redirect popup is its own window, attached to the window that last got input.
     window.popup(rect(150, 150, 120, 40));
     let mut popup = None;
-    b.wait("popup", |m, _, _| {
+    b.wait("popup", |m, _| {
         if let ServerMessage::WindowOpened(info) = m {
             popup = Some(info.clone());
         }
@@ -580,7 +550,7 @@ fn streams_pixels_injects_input_and_hands_over_control() {
     // Both clients see a later change.
     pattern.fill(rect(0, 0, 64, 64), [0xff, 0, 0, 0]);
     window.draw(&pattern, rect(0, 0, 64, 64));
-    a.wait("change on a", |_, state, _| shows(state, id, &pattern));
-    b.wait("change on b", |_, state, _| shows(state, id, &pattern));
+    a.wait("change on a", |_, state| shows(state, id, &pattern));
+    b.wait("change on b", |_, state| shows(state, id, &pattern));
     let _ = std::fs::remove_dir_all(dir);
 }

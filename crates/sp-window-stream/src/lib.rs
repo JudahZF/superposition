@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // Every fallible function returns this crate's self-describing error types.
 #![allow(clippy::missing_errors_doc)]
-//! Streams plug-in editor windows to egui clients.
+//! Streams plug-in editor windows to clients.
 //!
 //! On Linux the streamer (`sp-window-streamer`) sends every mapped top-level window of
 //! Superposition's private X server as lossless damage tiles. On macOS each rack worker streams

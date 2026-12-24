@@ -31,7 +31,6 @@ pub type InputError = (ErrorCode, String);
 
 /// The server keymap, plus keys the controller holds down.
 pub struct Keyboard {
-    first_keycode: u8,
     keysyms_per_keycode: u8,
     /// Keysym to keycode and whether Shift selects it (column 1).
     lookup: HashMap<u32, (u8, bool)>,
@@ -43,7 +42,6 @@ pub struct Keyboard {
 impl Keyboard {
     pub fn load(display: &Display) -> XResult<Self> {
         let mut keyboard = Self {
-            first_keycode: 0,
             keysyms_per_keycode: 0,
             lookup: HashMap::new(),
             scratch: Vec::new(),
@@ -64,7 +62,6 @@ impl Keyboard {
             .get_keyboard_mapping(first, last - first + 1)?
             .reply()?;
         let per = usize::from(reply.keysyms_per_keycode).max(1);
-        self.first_keycode = first;
         self.keysyms_per_keycode = reply.keysyms_per_keycode;
         self.lookup.clear();
         let mut empty = Vec::new();

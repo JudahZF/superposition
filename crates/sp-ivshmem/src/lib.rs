@@ -42,15 +42,6 @@ impl Doorbell {
     pub fn ring(&self) -> bool {
         rustix::io::write(&self.0, &1_u64.to_ne_bytes()) == Ok(8)
     }
-
-    /// Makes a second, independent copy of this doorbell.
-    ///
-    /// # Errors
-    ///
-    /// Returns the operating-system error if the descriptor cannot be duplicated.
-    pub fn try_clone(&self) -> io::Result<Self> {
-        Ok(Self(self.0.try_clone()?))
-    }
 }
 
 impl AsFd for Doorbell {
@@ -104,12 +95,6 @@ impl Interrupt {
             Err(rustix::io::Errno::AGAIN) => Ok(0),
             Err(error) => Err(error.into()),
         }
-    }
-}
-
-impl AsFd for Interrupt {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.as_fd()
     }
 }
 

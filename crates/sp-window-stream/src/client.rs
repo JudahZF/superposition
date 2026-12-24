@@ -29,7 +29,6 @@ pub struct StreamedWindow {
     height: u16,
     rgba: Vec<u8>,
     dirty: Vec<Rect>,
-    complete: bool,
 }
 
 impl StreamedWindow {
@@ -39,7 +38,6 @@ impl StreamedWindow {
             height: 0,
             rgba: Vec::new(),
             dirty: Vec::new(),
-            complete: false,
             info,
         };
         window.resize(window.info.width, window.info.height);
@@ -66,7 +64,7 @@ impl StreamedWindow {
         &self.info
     }
 
-    /// Framebuffer `[width, height]` in pixels, as egui's `ColorImage` expects.
+    /// Framebuffer `[width, height]` in pixels.
     pub fn size(&self) -> [usize; 2] {
         [self.width.into(), self.height.into()]
     }
@@ -74,12 +72,6 @@ impl StreamedWindow {
     /// Opaque RGBA8 pixels, rows top to bottom, `width * 4` bytes per row.
     pub fn rgba(&self) -> &[u8] {
         &self.rgba
-    }
-
-    /// The last applied frame message ended its frame. Uploading only then avoids showing a frame
-    /// that is still arriving in parts.
-    pub fn frame_complete(&self) -> bool {
-        self.complete
     }
 
     /// Rectangles changed since the last call, merged where they touch along rows and columns.
@@ -240,7 +232,6 @@ impl WindowStreamClient {
             .get_mut(&frame.window)
             .ok_or(ApplyError::UnknownWindow(frame.window))?;
         window.resize(frame.width, frame.height);
-        window.complete = frame.complete;
         let stride = usize::from(window.width) * 4;
         for tile in &frame.tiles {
             // The codec already checked that the rectangle lies inside the frame.
@@ -301,7 +292,7 @@ fn sub_rect(tile: Rect, x: usize, y: usize, width: usize, height: usize) -> Rect
     }
 }
 
-/// Turns fractional scroll deltas (for example egui points) into whole notches for
+/// Turns fractional scroll deltas (for example UI points) into whole notches for
 /// [`crate::InputEvent::Scroll`], keeping the remainder.
 pub struct ScrollAccumulator {
     units_per_notch: f32,

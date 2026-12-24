@@ -206,7 +206,6 @@ typedef struct SpAudioOutput {
     AudioDeviceID aggregate_device;
     uint32_t input_channels;
     uint32_t output_channels;
-    uint32_t output_channel_offset;
     uint32_t input_channel_offset;
     uint8_t device_listener_attached[3][5];
     _Atomic uint32_t device_event;
@@ -749,9 +748,8 @@ static SpNativeFailure sp_wait_notification(SpAudioOutput *output,
 
 static int sp_report_has_immutable_requirements(SpDeviceFormatReport report,
                                                 uint32_t frames, uint32_t channels) {
-    // The AUHAL client stream is fixed stereo, so an output with more physical channels is
-    // supported when it has channels 1 and 2 available. `sp_configure_output_channel_map`
-    // explicitly silences every physical channel after those two.
+    // An output with more physical channels than the client stream is supported.
+    // `sp_configure_output_channel_map` silences every physical channel after the client's.
     return report.channel_count >= channels &&
            !report.uses_variable_buffer_frame_sizes &&
            report.maximum_callback_frames_per_slice ==
@@ -768,15 +766,13 @@ static int sp_report_matches(SpDeviceFormatReport report, uint32_t frames,
            report.maximum_callback_frames_per_slice == frames;
 }
 
-// Maps the fixed two-channel AUHAL client stream to physical output channels 1 and 2. The
-// output-unit channel-map array indexes destination physical channels, so every remaining device
-// channel receives -1 and stays silent. This runs only during control-thread setup.
+// Maps the AUHAL client stream to the first physical output channels. The output-unit
+// channel-map array indexes destination physical channels, so every remaining device channel
+// receives -1 and stays silent. This runs only during control-thread setup.
 static SpNativeFailure sp_configure_output_channel_map(AudioUnit unit,
                                                        uint32_t physical_channels,
-                                                       uint32_t client_channels,
-                                                       uint32_t offset) {
-    if (client_channels == 0 || offset > physical_channels ||
-        client_channels > physical_channels - offset ||
+                                                       uint32_t client_channels) {
+    if (client_channels == 0 || client_channels > physical_channels ||
         physical_channels > UINT32_MAX / (uint32_t)sizeof(SInt32)) {
         return sp_native_error(SP_AUDIO_STATUS_UNSUPPORTED_FORMAT,
                                SP_AUDIO_OPERATION_CONFIGURE_CLIENT_FORMAT);
@@ -788,8 +784,7 @@ static SpNativeFailure sp_configure_output_channel_map(AudioUnit unit,
                                SP_AUDIO_OPERATION_CONFIGURE_CLIENT_FORMAT);
     }
     for (uint32_t channel = 0; channel < physical_channels; ++channel) {
-        channel_map[channel] = (channel >= offset && channel - offset < client_channels)
-                                   ? (SInt32)(channel - offset) : -1;
+        channel_map[channel] = channel < client_channels ? (SInt32)channel : -1;
     }
     OSStatus status = AudioUnitSetProperty(
         unit, kAudioOutputUnitProperty_ChannelMap, kAudioUnitScope_Input, 0,
@@ -1049,14 +1044,14 @@ static SpAudioResult sp_create_core_audio_output(
         }
     }
     if (!sp_report_has_immutable_requirements(report, output->frames,
-                                              output->multichannel ? output->output_channels + output->output_channel_offset : 2)) {
+                                              output->multichannel ? output->output_channels : 2)) {
         return sp_finish_failed_create(
             output, sp_result_error(SP_AUDIO_STATUS_UNSUPPORTED_FORMAT,
                                     SP_AUDIO_OPERATION_VERIFY_DEVICE_FORMAT,
                                     report));
     }
     if (!sp_report_matches(report, output->frames,
-                           output->multichannel ? output->output_channels + output->output_channel_offset : 2) &&
+                           output->multichannel ? output->output_channels : 2) &&
         !allow_reconfiguration) {
         return sp_finish_failed_create(
             output, sp_result_error(SP_AUDIO_STATUS_UNSUPPORTED_FORMAT,
@@ -1156,7 +1151,7 @@ static SpAudioResult sp_create_core_audio_output(
             output, sp_result_error(failure.status, failure.operation, report));
     }
     if (!sp_report_matches(report, output->frames,
-                           output->multichannel ? output->output_channels + output->output_channel_offset : 2)) {
+                           output->multichannel ? output->output_channels : 2)) {
         return sp_finish_failed_create(
             output, sp_result_error(SP_AUDIO_STATUS_UNSUPPORTED_FORMAT,
                                     SP_AUDIO_OPERATION_VERIFY_DEVICE_FORMAT,
@@ -1239,7 +1234,7 @@ static SpAudioResult sp_create_core_audio_output(
                             report));
     }
     failure = sp_configure_output_channel_map(output->unit, report.channel_count,
-                                              output_channels, output->output_channel_offset);
+                                              output_channels);
     if (failure.status != 0) {
         return sp_finish_failed_create(
             output, sp_result_error(failure.status, failure.operation, report));
