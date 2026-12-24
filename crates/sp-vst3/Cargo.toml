@@ -9,9 +9,6 @@ repository.workspace = true
 [features]
 # Isolated high-level VST3 hosting via vst3-host. Enabled only by helper binaries.
 sdk = ["dep:vst3-host"]
-# Official SDK backend. This is deliberately opt-in: build.rs requires VST3_SDK_DIR
-# only when this feature is enabled, keeping SDK-free and high-level helper builds portable.
-native-sdk = ["sdk"]
 # Worker-only native parent window for plug-in editors, their preview pictures, and (macOS) their
 # streamed pictures and injected input: AppKit on
 # macOS, X11 on Linux, Win32 in the Windows worker under Wine.
@@ -58,9 +55,6 @@ windows-sys = { version = "0.61.2", optional = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[build-dependencies]
-cc = "1.2.47"
-
 # Self-drawn OpenGL and Metal views for the window-server capture test.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-app-kit = { version = "0.3.2", features = ["NSOpenGL", "NSOpenGLView"] }
@@ -74,7 +68,7 @@ harness = false
 required-features = ["editor-window"]
 
 [lints.rust]
-# The native-sdk feature's sole FFI boundary is intentionally contained in native.rs.
+# The editor windows call AppKit and Win32.
 unsafe_code = "allow"
 missing_docs = "warn"
 

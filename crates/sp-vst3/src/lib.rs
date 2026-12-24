@@ -506,10 +506,6 @@ impl Vst3Inspector for FakeVst3Inspector {
 #[cfg(feature = "sdk")]
 pub mod sdk;
 
-/// Official native VST3 SDK backend with a C++ ABI containment shim.
-#[cfg(feature = "native-sdk")]
-pub mod native;
-
 #[cfg(test)]
 mod tests {
     use super::{

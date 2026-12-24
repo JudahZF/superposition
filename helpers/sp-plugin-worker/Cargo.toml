@@ -8,12 +8,7 @@ repository.workspace = true
 
 [features]
 default = ["sdk"]
-# High-level SDK support is retained for compatibility-only worker operation.
 sdk = ["sp-vst3/sdk", "sp-vst3/editor-window"]
-# The production preference: exact-class native SDK hosting via the C++ shim.
-native-sdk = ["sdk", "sp-vst3/native-sdk"]
-# Select the old vst3-host backend explicitly when native SDK hosting is unavailable.
-high-level-sdk = ["sdk"]
 
 [dependencies]
 rtrb.workspace = true
