@@ -214,8 +214,7 @@ input delayed by the plug-in's latency instead of its output. Each change betwee
 the two, including the join after warmup, fades over 16 samples. Rack latency
 therefore counts bypassed plug-ins. Each worker preallocates this history for
 65,536 frames of latency per slot (about 4.2 MiB); a plug-in reporting more
-passes silence while unheard. A slot suspected in a worker fault is deactivated
-in the replacement worker rather than bypassed, so it does not run. Rerouting a
+passes silence while unheard. Rerouting a
 rack's hardware channels uses the same path with every rack kept, so the move takes
 effect on the next block with no restart.
 Nothing in this path allocates, frees, or locks on the callback.
