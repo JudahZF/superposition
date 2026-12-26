@@ -8,6 +8,8 @@ mod editor_stream;
 mod remote_input;
 mod segment_chain;
 mod state_transfer;
+#[cfg(all(test, feature = "sdk", target_os = "linux"))]
+mod transport_bench;
 #[cfg(windows)]
 mod vm_threads;
 mod worker_runtime;
