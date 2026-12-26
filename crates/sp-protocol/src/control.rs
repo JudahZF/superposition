@@ -9,7 +9,7 @@
 //! This wire format is not shared memory and is never used by an audio callback. Every message is
 //! a four-byte little-endian body length followed by a fixed header. Headers are decoded and
 //! validated before allocating payload bytes. [`ControlRequestGate`] additionally rejects stale
-//! rack/bank generations and replayed IDs before it reads a request payload for dispatch. `SetSlotBypass` and `SetRackBypass` each carry exactly one byte: `0` clears bypass and `1` enables it. Slot bypass requires a slot identity; rack bypass forbids one.
+//! rack/bank generations and replayed IDs before it reads a request payload for dispatch. `SetSlotBypass` carries exactly one byte: `0` clears bypass and `1` enables it.
 
 use std::{
     fmt,
@@ -17,7 +17,7 @@ use std::{
 };
 
 pub const CONTROL_PROTOCOL_MAGIC: u32 = u32::from_le_bytes(*b"SPC1");
-pub const CONTROL_PROTOCOL_VERSION: u16 = 8;
+pub const CONTROL_PROTOCOL_VERSION: u16 = 9;
 pub const CONTROL_REQUEST_HEADER_BYTES: usize = 48;
 pub const CONTROL_RESPONSE_HEADER_BYTES: usize = 52;
 pub const MAX_CONTROL_FRAME_BYTES: usize = 1_048_576;
@@ -41,7 +41,7 @@ const NO_SLOT: u64 = 0;
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlOperation {
-    PreloadPlugin = 1,
+    // 1, 11 to 16, 23 and 25 are retired. Do not reuse them.
     LoadPlugin = 2,
     ActivateSlot = 3,
     DeactivateSlot = 4,
@@ -51,21 +51,13 @@ pub enum ControlOperation {
     ParameterMetadata = 8,
     ReadParameter = 9,
     WriteParameter = 10,
-    BeginParameterGesture = 11,
-    EndParameterGesture = 12,
-    CaptureState = 13,
-    RestoreState = 14,
-    NotifyLatency = 15,
-    NotifyRestart = 16,
     OpenNativeEditor = 17,
     CloseNativeEditor = 18,
     FocusNativeEditor = 19,
     ResizeNativeEditor = 20,
     Shutdown = 21,
     QueryHealth = 22,
-    QuerySlotAttribution = 23,
     SetSlotBypass = 24,
-    SetRackBypass = 25,
     BeginStateCapture = 26,
     ReadStateChunk = 27,
     BeginStateRestore = 28,
@@ -79,8 +71,7 @@ pub enum ControlOperation {
 }
 
 impl ControlOperation {
-    pub const ALL: [Self; 34] = [
-        Self::PreloadPlugin,
+    pub const ALL: [Self; 25] = [
         Self::LoadPlugin,
         Self::ActivateSlot,
         Self::DeactivateSlot,
@@ -90,21 +81,13 @@ impl ControlOperation {
         Self::ParameterMetadata,
         Self::ReadParameter,
         Self::WriteParameter,
-        Self::BeginParameterGesture,
-        Self::EndParameterGesture,
-        Self::CaptureState,
-        Self::RestoreState,
-        Self::NotifyLatency,
-        Self::NotifyRestart,
         Self::OpenNativeEditor,
         Self::CloseNativeEditor,
         Self::FocusNativeEditor,
         Self::ResizeNativeEditor,
         Self::Shutdown,
         Self::QueryHealth,
-        Self::QuerySlotAttribution,
         Self::SetSlotBypass,
-        Self::SetRackBypass,
         Self::BeginStateCapture,
         Self::ReadStateChunk,
         Self::BeginStateRestore,
@@ -118,7 +101,6 @@ impl ControlOperation {
 
     pub const fn from_wire(value: u16) -> Result<Self, ControlProtocolError> {
         match value {
-            1 => Ok(Self::PreloadPlugin),
             2 => Ok(Self::LoadPlugin),
             3 => Ok(Self::ActivateSlot),
             4 => Ok(Self::DeactivateSlot),
@@ -128,21 +110,13 @@ impl ControlOperation {
             8 => Ok(Self::ParameterMetadata),
             9 => Ok(Self::ReadParameter),
             10 => Ok(Self::WriteParameter),
-            11 => Ok(Self::BeginParameterGesture),
-            12 => Ok(Self::EndParameterGesture),
-            13 => Ok(Self::CaptureState),
-            14 => Ok(Self::RestoreState),
-            15 => Ok(Self::NotifyLatency),
-            16 => Ok(Self::NotifyRestart),
             17 => Ok(Self::OpenNativeEditor),
             18 => Ok(Self::CloseNativeEditor),
             19 => Ok(Self::FocusNativeEditor),
             20 => Ok(Self::ResizeNativeEditor),
             21 => Ok(Self::Shutdown),
             22 => Ok(Self::QueryHealth),
-            23 => Ok(Self::QuerySlotAttribution),
             24 => Ok(Self::SetSlotBypass),
-            25 => Ok(Self::SetRackBypass),
             26 => Ok(Self::BeginStateCapture),
             27 => Ok(Self::ReadStateChunk),
             28 => Ok(Self::BeginStateRestore),
@@ -168,10 +142,7 @@ impl ControlOperation {
             | Self::ReorderRack
             | Self::Shutdown
             | Self::QueryHealth
-            | Self::QuerySlotAttribution
-            | Self::SetRackBypass
             | Self::Rechain => SlotRule::Forbidden,
-            Self::NotifyRestart => SlotRule::Optional,
             _ => SlotRule::Required,
         }
     }
@@ -180,31 +151,25 @@ impl ControlOperation {
     #[must_use]
     pub const fn payload_bounds(self) -> (usize, usize) {
         match self {
-            Self::PreloadPlugin | Self::LoadPlugin => (1, MAX_PLUGIN_REFERENCE_BYTES),
+            Self::LoadPlugin => (1, MAX_PLUGIN_REFERENCE_BYTES),
             Self::RebuildRack => (1, MAX_RACK_REBUILD_BYTES),
             // count plus complete current and requested sparse membership lists.
             Self::ReorderRack => (3, 17),
             Self::ParameterMetadata
             | Self::ReadParameter
-            | Self::BeginParameterGesture
-            | Self::EndParameterGesture
-            | Self::NotifyLatency
             | Self::ResizeNativeEditor
             | Self::BeginStateRestore
             | Self::CommitStateRestore
             | Self::ReleaseStateTransfer
             | Self::CaptureEditorPreview => (8, 8),
             Self::WriteParameter => (16, 16),
-            Self::CaptureState => (0, 16),
             // Empty, or the new window's screen position.
             Self::OpenNativeEditor => (0, 8),
-            Self::RestoreState => (1, MAX_CONTROL_STATE_BYTES),
-            Self::NotifyRestart => (4, 16),
             Self::Rechain => (
                 crate::payload::CHAIN_TARGET_FIXED_BYTES,
                 crate::payload::CHAIN_TARGET_FIXED_BYTES + crate::payload::MAX_BANK_NAME_BYTES,
             ),
-            Self::SetSlotBypass | Self::SetRackBypass => (1, 1),
+            Self::SetSlotBypass => (1, 1),
             Self::ReadStateChunk => (20, 20),
             Self::ReadParameters => (1 + 8, 1 + crate::payload::MAX_PARAMETER_BATCH_SIZE * 8),
             Self::WriteStateChunk => (17, 16 + crate::payload::MAX_STATE_TRANSFER_CHUNK_BYTES),
@@ -215,7 +180,6 @@ impl ControlOperation {
             | Self::FocusNativeEditor
             | Self::Shutdown
             | Self::QueryHealth
-            | Self::QuerySlotAttribution
             | Self::BeginStateCapture => (0, 0),
         }
     }
@@ -245,8 +209,7 @@ impl ControlOperation {
             StateChunkWrite, StateTransferId, StateTransferLengths,
         };
         self.validate_payload(payload.len())?;
-        if matches!(self, Self::SetSlotBypass | Self::SetRackBypass) && !matches!(payload, [0 | 1])
-        {
+        if self == Self::SetSlotBypass && !matches!(payload, [0 | 1]) {
             return Err(ControlProtocolError::InvalidPayload);
         }
         if self == Self::ReorderRack {
@@ -276,13 +239,7 @@ impl ControlOperation {
             }
             _ => {}
         }
-        if matches!(
-            self,
-            Self::ParameterMetadata
-                | Self::ReadParameter
-                | Self::BeginParameterGesture
-                | Self::EndParameterGesture
-        ) {
+        if matches!(self, Self::ParameterMetadata | Self::ReadParameter) {
             crate::payload::ParameterId::decode(payload)?;
         }
         Ok(())
@@ -293,7 +250,6 @@ impl ControlOperation {
 pub enum SlotRule {
     Required,
     Forbidden,
-    Optional,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -499,12 +455,9 @@ impl ControlResponseStatus {
 pub struct ControlErrorCode(u16);
 
 impl ControlErrorCode {
-    pub const INVALID_REQUEST: Self = Self(1);
+    // 1, 3, 4 and 6 are retired. Do not reuse them.
     pub const UNSUPPORTED: Self = Self(2);
-    pub const STALE_GENERATION: Self = Self(3);
-    pub const DUPLICATE_REQUEST: Self = Self(4);
     pub const INTERNAL: Self = Self(5);
-    pub const UNAVAILABLE: Self = Self(6);
     pub const OPERATION_FAILED: Self = Self(7);
     #[must_use]
     pub const fn new(value: u16) -> Self {
@@ -686,9 +639,7 @@ impl ControlResponse {
     }
 
     pub fn validate_for(&self, request: &ControlRequest) -> Result<(), ControlProtocolError> {
-        let slot_matches = request.operation == ControlOperation::QuerySlotAttribution
-            || self.slot == request.slot;
-        if self.id != request.id || self.target != request.target || !slot_matches {
+        if self.id != request.id || self.target != request.target || self.slot != request.slot {
             Err(ControlProtocolError::CorrelationMismatch)
         } else {
             Ok(())
@@ -732,13 +683,6 @@ impl ControlRequestGate {
             last_id: None,
         }
     }
-    #[must_use]
-    pub const fn expected_target(&self) -> ControlTarget {
-        self.target
-    }
-    pub fn set_expected_target(&mut self, target: ControlTarget) {
-        self.target = target;
-    }
 
     /// Validates fixed header identities before allocating its opaque payload.
     pub fn read_from(
@@ -750,12 +694,6 @@ impl ControlRequestGate {
         let request = header.into_request(read_payload(reader, length)?)?;
         self.last_id = Some(request.id);
         Ok(request)
-    }
-    pub fn admit(&mut self, request: &ControlRequest) -> Result<(), ControlProtocolError> {
-        self.validate_target(request.target)?;
-        self.validate_id(request.id)?;
-        self.last_id = Some(request.id);
-        Ok(())
     }
     fn validate(&self, header: &RequestHeader) -> Result<(), ControlProtocolError> {
         self.validate_target(header.target)?;
@@ -1471,7 +1409,7 @@ mod tests {
         let (minimum, _) = operation.payload_bounds();
         let slot = match operation.slot_rule() {
             SlotRule::Required => Some(slot()),
-            SlotRule::Forbidden | SlotRule::Optional => None,
+            SlotRule::Forbidden => None,
         };
         let payload = if operation == ControlOperation::ReorderRack {
             vec![2, 0, 6, 6, 0]
@@ -1592,7 +1530,8 @@ mod tests {
             request.target(),
             request.slot(),
             ControlResponseStatus::Rejected,
-            ControlErrorRecord::new(ControlErrorCode::UNAVAILABLE, "quarantined").expect("record"),
+            ControlErrorRecord::new(ControlErrorCode::OPERATION_FAILED, "quarantined")
+                .expect("record"),
         )
         .expect("response");
         let mut bytes = Vec::new();
@@ -1604,8 +1543,8 @@ mod tests {
 
     #[test]
     fn malformed_unknown_oversized_stale_and_duplicate_headers_reject_before_payload_read() {
-        let preload = request(ControlOperation::PreloadPlugin, 1);
-        let mut unknown = request_header(&preload);
+        let load = request(ControlOperation::LoadPlugin, 1);
+        let mut unknown = request_header(&load);
         put_u16(&mut unknown, 6, u16::MAX);
         let mut unknown_reader =
             PanicAfterHeader::new(frame(CONTROL_REQUEST_HEADER_BYTES + 1, &unknown));
@@ -1614,7 +1553,7 @@ mod tests {
             Err(ControlProtocolError::UnknownOperation(_))
         ));
 
-        let mut oversized = request_header(&preload);
+        let mut oversized = request_header(&load);
         put_u32(
             &mut oversized,
             44,
@@ -1631,11 +1570,11 @@ mod tests {
 
         let mut gate = ControlRequestGate::new(target());
         let mut valid = Vec::new();
-        preload.write_to(&mut valid).expect("write");
+        load.write_to(&mut valid).expect("write");
         gate.read_from(&mut Cursor::new(valid)).expect("first");
-        let header = request_header(&preload);
+        let header = request_header(&load);
         let mut duplicate_reader = PanicAfterHeader::new(frame(
-            CONTROL_REQUEST_HEADER_BYTES + preload.payload().len(),
+            CONTROL_REQUEST_HEADER_BYTES + load.payload().len(),
             &header,
         ));
         assert!(matches!(

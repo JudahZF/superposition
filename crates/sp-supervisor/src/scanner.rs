@@ -22,8 +22,7 @@ use std::os::unix::fs::DirBuilderExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sp_model::{
-    PLUGIN_SCAN_METADATA_VERSION, PluginArchitecture, PluginClassScanMetadata, PluginScanMetadata,
-    PluginScanOutcome,
+    PLUGIN_SCAN_METADATA_VERSION, PluginArchitecture, PluginScanMetadata, PluginScanOutcome,
 };
 
 use sp_wine::{WineEnvironment, WineLauncher};
@@ -49,13 +48,6 @@ pub struct BundleFingerprint {
     /// Lowercase content digest.
     pub digest: String,
 }
-
-/// Compatibility alias for SDK-free per-class scan metadata.
-pub type ScanDescriptor = PluginClassScanMetadata;
-/// Compatibility alias for the platform-neutral isolated scan outcome.
-pub type ScanStatus = PluginScanOutcome;
-/// Compatibility alias for the persistent, versioned plug-in catalog.
-pub type ScanCache = PluginCatalog;
 
 /// Which build of the worker hosts a plug-in.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -175,21 +167,9 @@ impl Scanner {
         }
     }
 
-    /// Whether Windows bundles are scanned.
-    #[must_use]
-    pub const fn scans_windows(&self) -> bool {
-        self.windows.is_some()
-    }
-
     /// Returns the persistent catalog.
     #[must_use]
     pub const fn catalog(&self) -> &PluginCatalog {
-        &self.catalog
-    }
-
-    /// Compatibility accessor for callers that still use the older scan-cache name.
-    #[must_use]
-    pub const fn cache(&self) -> &ScanCache {
         &self.catalog
     }
 
@@ -290,22 +270,6 @@ impl Scanner {
             ));
         };
         quarantine.clear(fingerprint)
-    }
-
-    /// Clears all failure history and quarantines after an explicit user-requested reset.
-    ///
-    /// # Errors
-    ///
-    /// Returns `InvalidInput` if this scanner was not configured with persistent quarantine, or
-    /// an error when the atomic replacement cannot be persisted.
-    pub fn clear_all_quarantine(&mut self) -> std::io::Result<()> {
-        let Some(quarantine) = self.quarantine.as_mut() else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "scanner has no configured persistent quarantine",
-            ));
-        };
-        quarantine.clear_all()
     }
 
     fn scan_inner(
@@ -747,7 +711,7 @@ mod tests {
     use sp_model::{PluginArchitecture, PluginScanMetadata, PluginScanOutcome};
 
     use super::{
-        BundleFingerprint, CachedScan, ScanCache, Scanner, TemporaryScanReport,
+        BundleFingerprint, CachedScan, PluginCatalog, Scanner, TemporaryScanReport,
         USER_VST3_DIRECTORY, discover_vst3_bundles, fingerprint_bundle, map_scan,
     };
     use crate::TimedHelperResult;
@@ -781,37 +745,13 @@ mod tests {
     }
 
     #[test]
-    fn catalog_reuses_only_an_exact_fingerprint() {
-        let root = temporary_root();
-        let catalog_path = root.join("scan-catalog.json");
-        let bundle = root.join("Example.vst3");
-        fs::create_dir_all(&bundle).expect("create bundle");
-        let fingerprint = fingerprint_bundle(&bundle).expect("fingerprint bundle");
-        let canonical = fs::canonicalize(&bundle).expect("canonical bundle");
-        let mut catalog = ScanCache::open(&catalog_path).expect("open catalog");
-        catalog.insert(CachedScan {
-            bundle: canonical.clone(),
-            fingerprint: fingerprint.clone(),
-            platform: super::PluginPlatform::Native,
-            metadata: PluginScanMetadata::new(
-                PluginArchitecture::Arm64,
-                PluginScanOutcome::Supported,
-            ),
-        });
-        catalog.save().expect("save catalog");
-        let reopened = ScanCache::open(catalog_path).expect("reopen catalog");
-        assert!(reopened.get(&canonical, &fingerprint).is_some());
-        fs::remove_dir_all(root).expect("remove temporary root");
-    }
-
-    #[test]
     fn stale_metadata_version_rescans_one_bundle_without_clearing_catalog() {
         let root = temporary_root();
         let bundle = root.join("Example.vst3");
         fs::create_dir_all(&bundle).expect("create bundle");
         let bundle = fs::canonicalize(bundle).expect("canonical bundle");
         let fingerprint = fingerprint_bundle(&bundle).expect("fingerprint bundle");
-        let mut catalog = ScanCache::open(root.join("catalog.json")).expect("open catalog");
+        let mut catalog = PluginCatalog::open(root.join("catalog.json")).expect("open catalog");
         let mut stale =
             PluginScanMetadata::new(PluginArchitecture::Arm64, PluginScanOutcome::Supported);
         stale.version = sp_model::PLUGIN_SCAN_METADATA_VERSION - 1;
@@ -849,7 +789,7 @@ mod tests {
         fs::create_dir_all(&bundle).expect("create bundle");
         let quarantine_path = root.join("quarantine.json");
         let quarantine = PersistentQuarantine::open(&quarantine_path, 2).expect("open quarantine");
-        let catalog = ScanCache::open(root.join("catalog.json")).expect("open catalog");
+        let catalog = PluginCatalog::open(root.join("catalog.json")).expect("open catalog");
         let mut scanner =
             Scanner::new(root.join("missing-helper"), Duration::from_secs(1), catalog)
                 .with_quarantine(quarantine);
@@ -957,7 +897,7 @@ mod tests {
         .expect("write mock helper");
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))
             .expect("make mock helper executable");
-        let catalog = ScanCache::open(root.join("catalog.json")).expect("open catalog");
+        let catalog = PluginCatalog::open(root.join("catalog.json")).expect("open catalog");
         let mut scanner = Scanner::new(helper, Duration::from_secs(2), catalog);
         let scan = scanner.scan(&bundle).expect("scan bundle");
         assert_eq!(scan.outcome(), PluginScanOutcome::Supported);
@@ -989,7 +929,7 @@ mod tests {
             2,
             "bundle folders and single-file DLLs are both Windows plug-ins"
         );
-        let catalog = ScanCache::open(root.join("catalog.json")).expect("open catalog");
+        let catalog = PluginCatalog::open(root.join("catalog.json")).expect("open catalog");
         let quarantine =
             PersistentQuarantine::open(root.join("quarantine.json"), 1).expect("open quarantine");
         let mut scanner = Scanner::new(root.join("missing"), Duration::from_secs(5), catalog)

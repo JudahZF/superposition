@@ -161,14 +161,6 @@ impl AudioFormat {
         }
         Ok(self)
     }
-
-    /// Returns whether this format matches the alpha product contract.
-    #[must_use]
-    pub const fn is_product_format(self) -> bool {
-        matches!(self.sample_rate_hz, 48_000 | 96_000)
-            && self.channel_count == PRODUCT_CHANNEL_COUNT
-            && matches!(self.max_frames_per_callback, 32 | 64 | 128 | 256)
-    }
 }
 
 /// Validation failure for [`AudioFormat`].
@@ -216,53 +208,20 @@ impl std::error::Error for AudioFormatError {}
 
 /// Platform-neutral contract for an audio endpoint implementation.
 pub trait AudioEndpoint {
-    /// Lists output devices available to this endpoint.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the platform cannot enumerate devices.
-    fn enumerate_outputs(
-        &self,
-    ) -> Result<Vec<AudioDeviceInfo>, Box<dyn std::error::Error + Send + Sync>>;
-
-    /// Lists capture-capable devices. The default implementation preserves output-only backends.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the platform cannot enumerate capture devices.
-    fn enumerate_inputs(
-        &self,
-    ) -> Result<Vec<AudioDeviceInfo>, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(Vec::new())
-    }
-
-    /// Starts a selected route. Backends that only support the legacy default-output path may
-    /// reject this request; this default deliberately does not silently discard the selection.
+    /// Starts a selected route.
     ///
     /// # Errors
     ///
     /// Returns an error when the route is unsupported or cannot be started.
     fn start_route(
         &mut self,
-        _route: AudioRouteConfig,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Err("selected audio routes are not supported by this endpoint".into())
-    }
+        route: AudioRouteConfig,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
     /// Returns a pending device event, if any. This must be non-blocking.
     fn poll_event(&mut self) -> Option<AudioEndpointEvent> {
         None
     }
-
-    /// Starts the endpoint with a validated format.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the platform endpoint cannot start with `format`.
-    fn start(
-        &mut self,
-        format: AudioFormat,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
     /// Stops the endpoint and releases its backend resources.
     ///
@@ -296,16 +255,11 @@ mod tests {
     fn product_stereo_accepts_only_supported_frames() {
         let format = AudioFormat::product_stereo(128).expect("128 frames");
         assert_eq!(format.sample_rate_hz, PRODUCT_SAMPLE_RATE_HZ);
-        assert!(format.is_product_format());
         assert_eq!(
             AudioFormat::product_stereo(16),
             Err(AudioFormatError::UnsupportedProductFrames { frames: 16 })
         );
-        assert!(
-            AudioFormat::product(96_000, 32)
-                .unwrap()
-                .is_product_format()
-        );
+        assert!(AudioFormat::product(96_000, 32).is_ok());
         assert_eq!(
             AudioFormat::product(44_100, 64),
             Err(AudioFormatError::UnsupportedProductSampleRate {

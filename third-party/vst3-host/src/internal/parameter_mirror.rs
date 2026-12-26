@@ -224,6 +224,7 @@ impl ParameterMirror {
         f64::from_bits(bits)
     }
 
+    #[cfg(test)]
     pub(crate) fn unknown_id_count(&self) -> u64 {
         self.unknown_ids.load(Ordering::Relaxed)
     }

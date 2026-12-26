@@ -10,15 +10,13 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sp_model::{PluginSlot, Session};
+use sp_model::Session;
 use thiserror::Error;
 
 /// Current `session.json` document schema version. Version 2 adds plug-in sidechains.
 pub const SESSION_DOCUMENT_SCHEMA_VERSION: u32 = 2;
 /// Current `manifest.json` package schema version.
 pub const SESSION_PACKAGE_SCHEMA_VERSION: u32 = 1;
-/// Compatibility alias for callers that predate separate schemas.
-pub const SESSION_SCHEMA_VERSION: u32 = SESSION_DOCUMENT_SCHEMA_VERSION;
 
 /// Decode limits at the package trust boundary. Limits include JSON syntax before serde allocates
 /// nested application values.
@@ -234,15 +232,11 @@ impl Default for PackageManifest {
     }
 }
 
-/// In-memory package retained for source compatibility. On disk, its fields are split into
-/// `manifest.json` and `session.json`.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+/// A complete session. On disk, its fields are `manifest.json` and `session.json`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SessionPackage {
-    /// Version used to decode the package manifest.
-    pub schema_version: u32,
     /// The embedded versioned document.
     pub session_json: SessionDocument,
-    #[serde(default)]
     /// The manifest describing every committed payload.
     pub manifest: PackageManifest,
 }
@@ -252,7 +246,6 @@ impl SessionPackage {
     /// Wraps a document in a package with a default manifest.
     pub fn new(session_json: SessionDocument) -> Self {
         Self {
-            schema_version: SESSION_PACKAGE_SCHEMA_VERSION,
             session_json,
             manifest: PackageManifest::new(),
         }
@@ -261,12 +254,6 @@ impl SessionPackage {
     /// # Errors
     /// Returns [`SessionError`] when a schema version is unsupported or the model is inconsistent.
     pub fn validate(&self) -> Result<(), SessionError> {
-        if self.schema_version != SESSION_PACKAGE_SCHEMA_VERSION {
-            return Err(SessionError::UnsupportedPackageVersion {
-                found: self.schema_version,
-                supported: SESSION_PACKAGE_SCHEMA_VERSION,
-            });
-        }
         self.manifest.validate()?;
         self.session_json.validate()
     }
@@ -320,12 +307,6 @@ impl PackageLayout {
     pub fn session_json(&self) -> PathBuf {
         self.root.join("session.json")
     }
-    /// Legacy alias; recovery now retains a complete package, not one JSON file.
-    #[must_use]
-    /// Returns the rollback copy of the previous document.
-    pub fn previous_session_json(&self) -> PathBuf {
-        self.rollback_dir().join("session.json")
-    }
     #[must_use]
     /// Returns the clean-shutdown recovery marker path.
     pub fn recovery_json(&self) -> PathBuf {
@@ -362,24 +343,6 @@ impl PackageLayout {
         validate_instance_id(id)?;
         Ok(self.plugin_state_dir().join(id))
     }
-    /// Returns the opaque component stream path for a validated instance id.
-    /// # Errors
-    /// Returns [`SessionError`] when the instance id is unsafe.
-    pub fn component_bin(&self, id: &str) -> Result<PathBuf, SessionError> {
-        Ok(self.plugin_dir(id)?.join("component.bin"))
-    }
-    /// Returns the opaque controller stream path for a validated instance id.
-    /// # Errors
-    /// Returns [`SessionError`] when the instance id is unsafe.
-    pub fn controller_bin(&self, id: &str) -> Result<PathBuf, SessionError> {
-        Ok(self.plugin_dir(id)?.join("controller.bin"))
-    }
-    /// Returns the metadata path for a validated instance id.
-    /// # Errors
-    /// Returns [`SessionError`] when the instance id is unsafe.
-    pub fn plugin_metadata_json(&self, id: &str) -> Result<PathBuf, SessionError> {
-        Ok(self.plugin_dir(id)?.join("metadata.json"))
-    }
     /// Returns the editor picture path for a validated instance id.
     /// # Errors
     /// Returns [`SessionError`] when the instance id is unsafe.
@@ -392,23 +355,23 @@ impl PackageLayout {
 #[derive(Debug, Error)]
 pub enum SessionError {
     #[error(
-        "unsupported session package schema version {found}; newest supported version is {supported}"
+        "unsupported session package schema version {found}; this build supports version {supported}"
     )]
-    /// The package schema is newer than this build supports.
+    /// This build does not support the package schema.
     UnsupportedPackageVersion {
         /// Schema version found in the package manifest.
         found: u32,
-        /// Newest package schema version this build supports.
+        /// Package schema version this build supports.
         supported: u32,
     },
     #[error(
-        "unsupported session document schema version {found}; newest supported version is {supported}"
+        "unsupported session document schema version {found}; this build supports version {supported}"
     )]
-    /// The session document schema is newer than this build supports.
+    /// This build does not support the session document schema.
     UnsupportedDocumentVersion {
         /// Schema version found in `session.json`.
         found: u32,
-        /// Newest document schema version this build supports.
+        /// Document schema version this build supports.
         supported: u32,
     },
     #[error("invalid session model: {0}")]
@@ -684,13 +647,10 @@ impl AtomicFileSessionStore {
         let manifest = decode_manifest(&root.join("manifest.json"))?;
         let session_json = decode_document(&root.join("session.json"))?;
         validate_state_files(root, &manifest)?;
-        let package = SessionPackage {
-            schema_version: manifest.schema_version,
+        Ok(SessionPackage {
             session_json,
             manifest,
-        };
-        package.validate()?;
-        Ok(package)
+        })
     }
 
     fn transaction_committed(&self, transaction: &Path) -> bool {
@@ -734,47 +694,6 @@ impl AtomicFileSessionStore {
         }
     }
 
-    /// Compatible convenience API. It captures bytes through the same full-package transaction.
-    /// # Errors
-    /// Returns [`SessionError`] when validation, capture limits, or the atomic publish fail.
-    pub fn save_plugin_state(
-        &self,
-        id: &str,
-        component: &[u8],
-        controller: &[u8],
-    ) -> Result<(), SessionError> {
-        self.save_plugin_state_with_metadata(
-            id,
-            component,
-            controller,
-            PluginStateMetadata {
-                instance_id: id.into(),
-                ..PluginStateMetadata::default()
-            },
-        )
-    }
-    /// Captures one plug-in state through the same full-package transaction.
-    /// # Errors
-    /// Returns [`SessionError`] when validation, capture limits, or the atomic publish fail.
-    pub fn save_plugin_state_with_metadata(
-        &self,
-        id: &str,
-        component: &[u8],
-        controller: &[u8],
-        metadata: PluginStateMetadata,
-    ) -> Result<(), SessionError> {
-        let package = self.load()?;
-        self.save_with_states(
-            &package,
-            &[CapturedPluginState {
-                instance_id: id.to_owned(),
-                component: component.to_vec(),
-                controller: controller.to_vec(),
-                metadata,
-            }],
-            None,
-        )
-    }
     /// Loads the persisted component and controller streams for one plug-in instance.
     /// # Errors
     /// Returns [`SessionError`] when the instance id is invalid or a stream cannot be read.
@@ -796,59 +715,6 @@ impl AtomicFileSessionStore {
         let root = self.readable_root();
         read_json(&root.join("plugin-state").join(id).join("metadata.json"))
     }
-}
-
-/// Session persistence storage interface.
-pub trait SessionStore {
-    /// Loads a persisted session document.
-    /// # Errors
-    /// Returns an error when no document can be decoded.
-    fn load(&self) -> Result<SessionDocument, Box<dyn std::error::Error + Send + Sync>>;
-    /// Persists a session document.
-    /// # Errors
-    /// Returns an error when the document cannot be persisted.
-    fn save(
-        &self,
-        document: &SessionDocument,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
-}
-impl SessionStore for AtomicFileSessionStore {
-    fn load(&self) -> Result<SessionDocument, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(AtomicFileSessionStore::load(self)?.session_json)
-    }
-    fn save(
-        &self,
-        document: &SessionDocument,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.save_atomic(&SessionPackage::new(document.clone()))?;
-        Ok(())
-    }
-}
-
-/// App/supervisor-facing inert outcome. Callers must bypass these slots and display the reason.
-/// Why a saved slot is shown as a placeholder instead of a live plug-in.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PlaceholderReason {
-    /// No installed plug-in matches the session fingerprint.
-    MissingPlugin,
-    /// An installed plug-in exists but its fingerprint changed.
-    ChangedPlugin,
-    /// The matching plug-in is quarantined.
-    Quarantined,
-}
-/// A saved slot preserved verbatim while its plug-in cannot be loaded.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MissingPluginPlaceholder {
-    /// Rack owning the placeholder slot.
-    pub rack_index: usize,
-    /// Slot position within the rack.
-    pub slot_index: usize,
-    /// Stable session instance identifier.
-    pub instance_id: String,
-    /// Fingerprint the session expects for this slot.
-    pub fingerprint: String,
-    /// Why the slot is currently a placeholder.
-    pub reason: PlaceholderReason,
 }
 
 /// High-level controller pairing a loaded document with its atomic store.
@@ -1057,145 +923,44 @@ impl SessionController {
             captured_at_unix_ms: declared.captured_at_unix_ms,
         }))
     }
-    #[must_use]
-    /// Lists slots whose plug-ins are not installed, preserving their saved configuration.
-    pub fn missing_plugin_placeholders(
-        &self,
-        available: &BTreeSet<String>,
-        quarantined: &BTreeSet<String>,
-    ) -> Vec<MissingPluginPlaceholder> {
-        self.document
-            .model
-            .racks
-            .iter()
-            .enumerate()
-            .flat_map(|(rack_index, rack)| {
-                rack.slots
-                    .iter()
-                    .enumerate()
-                    .filter_map(move |(slot_index, slot)| {
-                        let fingerprint = slot.plugin.fingerprint.digest.clone();
-                        let reason = if quarantined.contains(&fingerprint) {
-                            Some(PlaceholderReason::Quarantined)
-                        } else if !available.contains(&fingerprint) {
-                            Some(PlaceholderReason::MissingPlugin)
-                        } else {
-                            None
-                        }?;
-                        Some(MissingPluginPlaceholder {
-                            rack_index,
-                            slot_index,
-                            instance_id: slot.id.0.clone(),
-                            fingerprint,
-                            reason,
-                        })
-                    })
-            })
-            .collect()
-    }
-}
-
-#[must_use]
-/// Scenes never restore opaque plug-in state; recall stays parameter-oriented.
-pub const fn scene_may_restore_opaque_state() -> bool {
-    false
-}
-#[must_use]
-/// Returns whether a slot references a plug-in that is not currently installed.
-pub fn slot_is_placeholder(slot: &PluginSlot, available: &BTreeSet<String>) -> bool {
-    !available.contains(&slot.plugin.fingerprint.digest)
-}
-/// Classifies a scanned candidate without activating it. The app/supervisor must bypass every
-/// result except `Ready` and surface the returned state to the user.
-#[must_use]
-/// Classifies whether saved opaque state may be restored for an instance.
-pub fn plugin_activation_state(
-    expected_fingerprint: &str,
-    discovered_fingerprint: Option<&str>,
-    quarantined: bool,
-) -> PluginActivationState {
-    if quarantined {
-        PluginActivationState::Quarantined
-    } else if discovered_fingerprint.is_none() {
-        PluginActivationState::Missing
-    } else if discovered_fingerprint != Some(expected_fingerprint) {
-        PluginActivationState::Changed
-    } else {
-        PluginActivationState::Ready
-    }
 }
 
 fn decode_manifest(path: &Path) -> Result<PackageManifest, SessionError> {
     let value = bounded_json(path)?;
-    let migrated = migrate_package(value)?;
-    let manifest: PackageManifest = serde_json::from_value(migrated)?;
+    let version = schema_version(&value, "package")?;
+    if version != SESSION_PACKAGE_SCHEMA_VERSION {
+        return Err(SessionError::UnsupportedPackageVersion {
+            found: version,
+            supported: SESSION_PACKAGE_SCHEMA_VERSION,
+        });
+    }
+    let manifest: PackageManifest = serde_json::from_value(value)?;
     manifest.validate()?;
     Ok(manifest)
 }
 fn decode_document(path: &Path) -> Result<SessionDocument, SessionError> {
     let value = bounded_json(path)?;
-    let migrated = migrate_document(value)?;
-    let document: SessionDocument = serde_json::from_value(migrated)?;
+    let document: SessionDocument = serde_json::from_value(migrate_document(value)?)?;
     document.validate()?;
     Ok(document)
 }
 
-/// Directional migration dispatcher. A newer version is never rewritten or guessed.
-fn migrate_package(mut value: Value) -> Result<Value, SessionError> {
-    loop {
-        let version = schema_version(&value, "package")?;
-        if version > SESSION_PACKAGE_SCHEMA_VERSION {
-            return Err(SessionError::UnsupportedPackageVersion {
-                found: version,
-                supported: SESSION_PACKAGE_SCHEMA_VERSION,
-            });
-        }
-        if version == SESSION_PACKAGE_SCHEMA_VERSION {
-            return Ok(value);
-        }
-        value = match version {
-            0 => migrate_package_v0_to_v1(value),
-            _ => unreachable!(),
-        };
-    }
-}
+/// Checks the document version before serde decodes it. Version 1 slots have no sidechain
+/// field, which decodes as none.
 fn migrate_document(mut value: Value) -> Result<Value, SessionError> {
-    loop {
-        let version = schema_version(&value, "document")?;
-        if version > SESSION_DOCUMENT_SCHEMA_VERSION {
+    match schema_version(&value, "document")? {
+        SESSION_DOCUMENT_SCHEMA_VERSION => {}
+        1 => value["schema_version"] = Value::from(SESSION_DOCUMENT_SCHEMA_VERSION),
+        found => {
             return Err(SessionError::UnsupportedDocumentVersion {
-                found: version,
+                found,
                 supported: SESSION_DOCUMENT_SCHEMA_VERSION,
             });
         }
-        if version == SESSION_DOCUMENT_SCHEMA_VERSION {
-            return Ok(value);
-        }
-        value = match version {
-            0 => migrate_document_v0_to_v1(value),
-            1 => migrate_document_v1_to_v2(value),
-            _ => unreachable!(),
-        };
     }
+    Ok(value)
 }
-fn migrate_package_v0_to_v1(mut value: Value) -> Value {
-    value["schema_version"] = Value::from(1);
-    value
-        .as_object_mut()
-        .expect("version checked")
-        .entry("revision")
-        .or_insert_with(|| Value::from("migrated-v0"));
-    value
-}
-fn migrate_document_v0_to_v1(mut value: Value) -> Value {
-    value["schema_version"] = Value::from(1);
-    value
-}
-/// Version 1 slots have no sidechain field, which decodes as none.
-fn migrate_document_v1_to_v2(mut value: Value) -> Value {
-    value["schema_version"] = Value::from(2);
-    value
-}
+
 fn schema_version(value: &Value, kind: &'static str) -> Result<u32, SessionError> {
     value
         .get("schema_version")
@@ -1455,8 +1220,8 @@ mod tests {
     use super::*;
     use sp_model::{
         ChannelLayout, Endpoint, EndpointId, GainDb, NormalizedParameters, PluginDescriptor,
-        PluginFingerprint, PluginIdentity, PluginInstanceId, Rack, RackId, RackTopology, Source,
-        SourceId,
+        PluginFingerprint, PluginIdentity, PluginInstanceId, PluginSlot, Rack, RackId,
+        RackTopology, Source, SourceId,
     };
     use std::{
         fs,
@@ -1477,6 +1242,22 @@ mod tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ))
     }
+    /// Captures one plug-in state through the full-package transaction.
+    fn save_plugin_state(
+        store: &AtomicFileSessionStore,
+        id: &str,
+        component: &[u8],
+        controller: &[u8],
+        metadata: PluginStateMetadata,
+    ) -> Result<(), SessionError> {
+        let capture = CapturedPluginState {
+            instance_id: id.to_owned(),
+            component: component.to_vec(),
+            controller: controller.to_vec(),
+            metadata,
+        };
+        store.save_with_states(&store.load()?, &[capture], None)
+    }
     #[test]
     fn state_capture_round_trips_with_its_metadata() {
         let root = root();
@@ -1493,9 +1274,7 @@ mod tests {
             },
             ..PluginStateMetadata::default()
         };
-        store
-            .save_plugin_state_with_metadata("slot-1", &[1, 2], &[3], metadata.clone())
-            .expect("state");
+        save_plugin_state(&store, "slot-1", &[1, 2], &[3], metadata.clone()).expect("state");
         assert_eq!(
             store.load_plugin_state("slot-1").expect("read"),
             (vec![1, 2], vec![3])
@@ -1615,10 +1394,9 @@ mod tests {
         store
             .save_atomic(&SessionPackage::new(SessionDocument::empty()))
             .expect("save");
-        store.save_plugin_state("a", &[1], &[2]).expect("a");
-        store.save_plugin_state("b", &[3], &[4]).expect("b");
-        store
-            .save_plugin_state("a", &[5, 6], &[7])
+        save_plugin_state(&store, "a", &[1], &[2], PluginStateMetadata::default()).expect("a");
+        save_plugin_state(&store, "b", &[3], &[4], PluginStateMetadata::default()).expect("b");
+        save_plugin_state(&store, "a", &[5, 6], &[7], PluginStateMetadata::default())
             .expect("a again");
         assert_eq!(
             store.load_plugin_state("a").expect("a"),
@@ -1676,10 +1454,6 @@ mod tests {
             validate_opaque(MAX_OPAQUE_STATE_BYTES + 1),
             Err(SessionError::LimitExceeded { .. })
         ));
-        assert_eq!(
-            plugin_activation_state("expected", Some("changed"), false),
-            PluginActivationState::Changed
-        );
     }
 
     /// A stereo document whose racks hold plug-in slots with the given instance IDs.

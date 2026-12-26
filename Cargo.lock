@@ -4487,12 +4487,9 @@ name = "sp-audio-io-macos"
 version = "0.1.0"
 dependencies = [
  "cc",
- "rtrb 0.3.5",
  "sp-audio-io",
  "sp-engine",
  "sp-midi",
- "sp-model",
- "sp-shared-memory",
  "sp-shared-memory-os",
 ]
 
@@ -4518,9 +4515,7 @@ name = "sp-engine"
 version = "0.1.0"
 dependencies = [
  "sp-model",
- "sp-protocol",
  "sp-rack-lane",
- "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -4546,7 +4541,6 @@ version = "0.1.0"
 dependencies = [
  "midir",
  "rtrb 0.3.5",
- "sp-model",
 ]
 
 [[package]]
@@ -4659,7 +4653,6 @@ name = "sp-vst3"
 version = "0.1.0"
 dependencies = [
  "block2",
- "cc",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",
@@ -5822,16 +5815,10 @@ dependencies = [
  "libc",
  "libloading 0.8.9",
  "log",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
- "rtrb 0.3.5",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
  "vst3",
- "winapi",
- "xcb",
 ]
 
 [[package]]
@@ -6784,10 +6771,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "sp-midi",
- "sp-shared-memory",
  "sp-shared-memory-os",
- "sp-supervisor",
 ]
 
 [[package]]

@@ -5,16 +5,15 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 use sp_audio_io::{
-    AudioDeviceId, AudioDeviceInfo, AudioEndpoint, AudioEndpointEvent, AudioFormat,
-    AudioFormatError, AudioRouteConfig, BlockFrames, CallbackTelemetry, PRODUCT_SAMPLE_RATES_HZ,
-    ProductRenderer, StoppedRecoveryAccess,
+    AudioDeviceId, AudioEndpoint, AudioEndpointEvent, AudioFormat, AudioFormatError,
+    AudioRouteConfig, BlockFrames, CallbackTelemetry, PRODUCT_SAMPLE_RATES_HZ, ProductRenderer,
+    StoppedRecoveryAccess,
 };
-use sp_engine::{PreparedGraph, RealtimeRackMixer};
 use sp_shared_memory_os::SchedulingMode;
 
-use crate::bridge::{SessionCounters, SessionFormat};
+use crate::TunnelDevice;
+use crate::bridge::SessionFormat;
 use crate::session::Session;
-use crate::{AddedLatency, TunnelDevice};
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -22,15 +21,13 @@ struct Running {
     session: Session,
     /// The route; its rate must stay the system rate.
     route: AudioRouteConfig,
-    /// Started by `start_route`, not by the legacy stereo `start`.
-    selected: bool,
     /// The configuration change has been reported and the output muted.
     reported_change: bool,
 }
 
 /// Product audio on Tunnel: the renderer runs once per session block on its own thread, fed
 /// from "Superposition inputs" and feeding "Superposition outputs". The Tunnel system is the
-/// clock; [`TunnelAudioEndpoint::latency`] is what the session adds between the endpoints.
+/// clock; [`crate::AddedLatency`] is what the session adds between the endpoints.
 ///
 /// Stopping returns the original renderer. If the render thread cannot be retired, the
 /// endpoint latches [`TunnelAudioEndpoint::is_faulted`] and must be replaced.
@@ -52,12 +49,6 @@ impl std::fmt::Debug for TunnelAudioEndpoint {
 }
 
 impl TunnelAudioEndpoint {
-    /// Creates a stopped endpoint on `device` with an empty graph.
-    #[must_use]
-    pub fn new(device: Arc<TunnelDevice>) -> Self {
-        Self::with_renderer(device, ProductRenderer::new(PreparedGraph::empty()))
-    }
-
     /// Creates a stopped endpoint on `device` with a caller-configured renderer.
     #[must_use]
     pub fn with_renderer(device: Arc<TunnelDevice>, renderer: ProductRenderer) -> Self {
@@ -67,27 +58,6 @@ impl TunnelAudioEndpoint {
             running: None,
             retirement_failed: false,
         }
-    }
-
-    /// Accepted for API parity. The Tunnel master owns the system rate and cycle, and any
-    /// product block runs on any cycle, so there is nothing to reconfigure.
-    #[must_use]
-    pub const fn allow_device_reconfiguration(self) -> Self {
-        self
-    }
-
-    /// The device this endpoint runs on.
-    pub const fn device(&self) -> &Arc<TunnelDevice> {
-        &self.device
-    }
-
-    /// Returns the explicitly selected route while the endpoint is running.
-    #[must_use]
-    pub fn selected_route(&self) -> Option<&AudioRouteConfig> {
-        self.running
-            .as_ref()
-            .filter(|running| running.selected)
-            .map(|running| &running.route)
     }
 
     /// Whether the render thread could not be retired and this endpoint must be replaced.
@@ -107,7 +77,7 @@ impl TunnelAudioEndpoint {
     }
 
     /// Returns coherent counters while a session runs. See
-    /// [`SessionCounters::callback_telemetry`] for the mapping.
+    /// [`crate::SessionCounters::callback_telemetry`] for the mapping.
     #[must_use]
     pub fn callback_telemetry(&self) -> Option<CallbackTelemetry> {
         self.running.as_ref().map(|running| {
@@ -118,23 +88,6 @@ impl TunnelAudioEndpoint {
                 .counters()
                 .callback_telemetry(format.block)
         })
-    }
-
-    /// The session counters, with underruns and overruns apart, while a session runs.
-    #[must_use]
-    pub fn session_counters(&self) -> Option<SessionCounters> {
-        self.running
-            .as_ref()
-            .map(|running| running.session.telemetry().counters())
-    }
-
-    /// The latency between "Superposition inputs" and "Superposition outputs" while a session
-    /// runs. Tunnel flow latencies come on top.
-    #[must_use]
-    pub fn latency(&self) -> Option<AddedLatency> {
-        self.running
-            .as_ref()
-            .map(|running| running.session.format().latency())
     }
 
     /// The render thread's scheduling while a session runs.
@@ -155,22 +108,6 @@ impl TunnelAudioEndpoint {
         self.pending_renderer.take()
     }
 
-    /// Configures the pending mixer while the endpoint is stopped.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the session is already running.
-    pub fn with_pending_mixer_mut<R>(
-        &mut self,
-        configure: impl FnOnce(&mut RealtimeRackMixer) -> R,
-    ) -> Result<R, BoxError> {
-        let renderer = self
-            .pending_renderer
-            .as_mut()
-            .ok_or("audio endpoint is running; stop before configuring the mixer")?;
-        Ok(configure(renderer.mixer_mut()))
-    }
-
     fn check_device(&self, id: &AudioDeviceId) -> Result<(), BoxError> {
         if id == self.device.id() {
             Ok(())
@@ -180,7 +117,7 @@ impl TunnelAudioEndpoint {
     }
 
     /// Checks the system rate and starts a session on the device.
-    fn open(&mut self, route: AudioRouteConfig, inputs: u16, stereo: bool) -> Result<(), BoxError> {
+    fn open(&mut self, route: AudioRouteConfig, inputs: u16) -> Result<(), BoxError> {
         let format = route.format;
         let block = BlockFrames::from_u32(format.max_frames_per_callback).ok_or(
             AudioFormatError::UnsupportedProductFrames {
@@ -216,7 +153,7 @@ impl TunnelAudioEndpoint {
             inputs,
             outputs: format.channel_count,
         };
-        let (session, network) = match Session::start(renderer, session_format, stereo) {
+        let (session, network) = match Session::start(renderer, session_format) {
             Ok(started) => started,
             Err(failed) => {
                 self.retirement_failed = failed.renderer.is_none();
@@ -235,7 +172,6 @@ impl TunnelAudioEndpoint {
         self.running = Some(Running {
             session,
             route,
-            selected: !stereo,
             reported_change: false,
         });
         Ok(())
@@ -279,14 +215,6 @@ fn validate_product_format(format: AudioFormat, outputs: u16) -> Result<AudioFor
 }
 
 impl AudioEndpoint for TunnelAudioEndpoint {
-    fn enumerate_outputs(&self) -> Result<Vec<AudioDeviceInfo>, BoxError> {
-        Ok(vec![self.device.info()])
-    }
-
-    fn enumerate_inputs(&self) -> Result<Vec<AudioDeviceInfo>, BoxError> {
-        Ok(vec![self.device.info()])
-    }
-
     fn start_route(&mut self, route: AudioRouteConfig) -> Result<(), BoxError> {
         let channels = self.device.channels();
         let format = validate_product_format(route.format, channels.outputs)?;
@@ -303,7 +231,7 @@ impl AudioEndpoint for TunnelAudioEndpoint {
             .as_ref()
             .ok_or("audio renderer could not be safely recovered; rebuild the endpoint")?
             .validate_routes(usize::from(inputs), usize::from(format.channel_count))?;
-        self.open(AudioRouteConfig { format, ..route }, inputs, false)
+        self.open(AudioRouteConfig { format, ..route }, inputs)
     }
 
     fn poll_event(&mut self) -> Option<AudioEndpointEvent> {
@@ -326,22 +254,6 @@ impl AudioEndpoint for TunnelAudioEndpoint {
         Some(AudioEndpointEvent::DeviceConfigurationChanged {
             device: self.device.id().clone(),
         })
-    }
-
-    fn start(&mut self, format: AudioFormat) -> Result<(), BoxError> {
-        let format = validate_product_format(format, self.device.channels().outputs)?;
-        if !format.is_product_format() {
-            return Err(Box::new(AudioFormatError::UnsupportedProductFrames {
-                frames: format.max_frames_per_callback,
-            }));
-        }
-        self.stop()?;
-        let route = AudioRouteConfig {
-            input: None,
-            output: self.device.id().clone(),
-            format,
-        };
-        self.open(route, 0, true)
     }
 
     fn stop(&mut self) -> Result<(), BoxError> {

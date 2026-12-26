@@ -49,9 +49,8 @@ impl Session {
     pub(crate) fn start(
         renderer: Box<ProductRenderer>,
         format: SessionFormat,
-        stereo: bool,
     ) -> Result<(Self, NetworkSide), StartFailed> {
-        let (mut network, stage) = bridge::session(renderer, format, stereo);
+        let (mut network, stage) = bridge::session(renderer, format);
         let telemetry = stage.telemetry();
         // The stage moves to the thread only after it started, so a failed spawn keeps it.
         let (stage_tx, stage_rx) = sync_channel::<RenderStage>(1);
@@ -175,7 +174,7 @@ mod tests {
             inputs: 2,
             outputs: 2,
         };
-        let Ok((session, mut network)) = Session::start(renderer, format, false) else {
+        let Ok((session, mut network)) = Session::start(renderer, format) else {
             panic!("the render thread did not start");
         };
         let channels = TunnelChannels {

@@ -174,8 +174,6 @@ struct WindowCapture {
     answered_number: u64,
     /// The newest answer: a picture until it is taken, a failure until a newer answer comes.
     picture: Option<Picture>,
-    /// The pictures and failures that came.
-    count: u64,
 }
 
 /// A content filter that crosses to `ScreenCaptureKit`'s queues.
@@ -209,7 +207,6 @@ fn finish(capture: &Mutex<WindowCapture>, number: u64, picture: Picture) {
         state.answered_number = number;
         state.picture = Some(picture);
     }
-    state.count += 1;
 }
 
 /// The words of a `ScreenCaptureKit` error, or `fallback`.
@@ -327,18 +324,14 @@ unsafe fn content_bgrx(sample: *mut c_void, size: CaptureSize) -> Picture {
     }
 }
 
-/// Draws `image` at `drawn` points from the bottom-left corner into BGRX `pixels` of `size`,
-/// rows top to bottom: the window-stream tile format. Whatever lies above `size` is cut off.
+/// Draws `image` into BGRX `pixels` of `size`, rows top to bottom: the window-stream tile
+/// format. `size` is not empty.
 fn draw_bgrx(
     image: &CGImage,
     size: (u16, u16),
-    drawn: (f64, f64),
     pixels: &mut Vec<u8>,
 ) -> Result<(u16, u16), String> {
     let (width, height) = size;
-    if width == 0 || height == 0 {
-        return Err("native editor window has no content".to_owned());
-    }
     // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics constant.
     let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
         .ok_or("sRGB color space is unavailable")?;
@@ -363,7 +356,10 @@ fn draw_bgrx(
     .ok_or("native editor capture context could not be made")?;
     CGContext::draw_image(
         Some(&context),
-        NSRect::new(NSPoint::ZERO, NSSize::new(drawn.0, drawn.1)),
+        NSRect::new(
+            NSPoint::ZERO,
+            NSSize::new(f64::from(width), f64::from(height)),
+        ),
         Some(image),
     );
     drop(context);
@@ -581,12 +577,7 @@ impl MacOsEditorWindow {
             let image = bitmap
                 .CGImage()
                 .ok_or("native editor cache bitmap has no image")?;
-            draw_bgrx(
-                &image,
-                (width, height),
-                (f64::from(width), f64::from(height)),
-                pixels,
-            )
+            draw_bgrx(&image, (width, height), pixels)
         })
     }
 
@@ -687,12 +678,6 @@ impl MacOsEditorWindow {
             Some(Err(error)) => Some(Err(error.clone())),
             _ => state.picture.take(),
         }
-    }
-
-    /// How many answers to [`Self::request_capture`] came: pictures and failures.
-    #[must_use]
-    pub fn captures(&self) -> u64 {
-        lock(&self.capture).count
     }
 
     /// Delivers synthesized input to this window as if the user gave it. The events go through

@@ -34,13 +34,16 @@ use std::{
 };
 
 use sp_audio_io::{
-    BlockFrames, InterleavedStereoF32, OutputRenderer, ProductRenderer, RackSharedMemoryDispatcher,
+    BlockFrames, MultiChannelDuplexF32, MultiChannelDuplexRenderer, ProductRenderer,
+    RackAutomationEvents, RackSharedMemoryDispatcher,
 };
+use sp_engine::{MAX_MIX_FRAMES, MIX_CHANNELS};
 use sp_model::{
-    ChannelLayout, Endpoint, EndpointId, Rack, RackId, RackTopology, Session, Source, SourceId,
+    ChannelLayout, Endpoint, EndpointId, MAX_RACKS, Rack, RackId, RackTopology, Session, Source,
+    SourceId,
 };
 use sp_protocol::SlotState;
-use sp_shared_memory_os::{MonotonicClock, SharedMemoryRegion};
+use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal, SharedMemoryRegion};
 
 use crate::{CatalogPlugin, ProductRuntime, engine};
 
@@ -201,11 +204,23 @@ fn run_lane(
     stop: &AtomicBool,
 ) -> (Vec<LaneBlock>, sp_audio_io::RackDispatchTelemetry) {
     let [first, second, third] = banks;
-    let mut dispatcher = RackSharedMemoryDispatcher::new_indexed(vec![(
+    let mut dispatcher = RackSharedMemoryDispatcher::with_rack_banks(vec![(
         0,
-        SharedMemoryRegion::open(first.name()).expect("callback mapping"),
+        [
+            SharedMemoryRegion::open(first.name()).expect("callback mapping"),
+            SharedMemoryRegion::create(first.generation() + 1).expect("replacement mapping"),
+        ],
+        0,
+        Arc::new(RackRecoverySignal::new()),
     )])
     .expect("dispatcher");
+    let automation: Box<[_; MAX_RACKS]> = vec![RackAutomationEvents::new(); MAX_RACKS]
+        .try_into()
+        .ok()
+        .expect("one entry per rack");
+    let mut inputs: Box<[_; MAX_RACKS]> = vec![[0.0_f32; MAX_MIX_FRAMES * MIX_CHANNELS]; MAX_RACKS]
+        .try_into()
+        .expect("one input per rack");
     assert!(dispatcher.set_pipelined(0, true));
     let period = Duration::from_nanos(
         u64::try_from(FRAMES).unwrap() * 1_000_000_000 / u64::from(SAMPLE_RATE),
@@ -238,7 +253,15 @@ fn run_lane(
             .zip(completion(&second))
             .zip(completion(&third))
             .map(|((first, second), third)| [first, second, third]);
-        dispatcher.process_block(&input, &[], FRAMES, period * 3 / 4);
+        inputs[0][..input.len()].copy_from_slice(&input);
+        dispatcher.process_block_with_rack_inputs(
+            &inputs,
+            None,
+            &[],
+            &automation,
+            FRAMES,
+            period * 3 / 4,
+        );
         let mut output = [0.0; FRAMES * 2];
         if let sp_engine::RackAudioSource::Wet(wet) = dispatcher.sources()[0] {
             output.copy_from_slice(&wet[..FRAMES * 2]);
@@ -557,10 +580,11 @@ fn rack_worker_pids(product: &ProductRuntime) -> Vec<u64> {
 fn run_callback(mut renderer: ProductRenderer, stop: &AtomicBool) -> ProductRenderer {
     let period =
         Duration::from_secs(1) * u32::try_from(FRAMES).expect("block frames") / SAMPLE_RATE;
+    let input = [0.0_f32; FRAMES * 2];
     let mut buffer = vec![0.0_f32; FRAMES * 2];
     let mut next = Instant::now();
     while !stop.load(Ordering::Acquire) {
-        let block = InterleavedStereoF32::new(&mut buffer, BlockFrames::Frames128)
+        let block = MultiChannelDuplexF32::new(&input, &mut buffer, 2, 2, BlockFrames::Frames128)
             .expect("one stereo block");
         renderer.render(block);
         next += period;

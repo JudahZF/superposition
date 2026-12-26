@@ -345,7 +345,7 @@ mod tests {
 
     fn requested(value: f32) -> BlockSlot {
         let mut slot = BlockSlot::new();
-        slot.publish_request(
+        slot.publish_timed_request_at(
             BlockTicket {
                 generation: 1,
                 sequence: 1,
@@ -359,6 +359,8 @@ mod tests {
                 flags: 0,
                 sidechain_slots: 0,
             },
+            MonotonicClock::new().unwrap().now_ticks(),
+            0,
         )
         .unwrap();
         // The rack has already written this segment's output.

@@ -5,9 +5,7 @@
 use std::ptr;
 use std::sync::atomic::AtomicU64;
 
-use sp_protocol::{
-    BLOCK_SLOT_COUNT, BlockSlot, MAX_PLUGINS_PER_RACK, MAX_RACKS, ProtocolHeader, RackDescriptor,
-};
+use sp_protocol::{BLOCK_SLOT_COUNT, BlockSlot, MAX_PLUGINS_PER_RACK, ProtocolHeader};
 
 use super::parameter_feedback::{
     PARAMETER_FEEDBACK_CAPACITY_PER_SLOT, ParameterFeedbackCell, ParameterFeedbackSlot,
@@ -26,10 +24,6 @@ pub(super) fn new_boxed(generation: u64) -> Result<Box<SharedBank>, SharedMemory
     unsafe {
         ptr::addr_of_mut!((*destination).header)
             .write(ProtocolHeader::new(bank_size_u32(), generation));
-        let racks = ptr::addr_of_mut!((*destination).racks).cast::<RackDescriptor>();
-        for index in 0..MAX_RACKS {
-            racks.add(index).write(RackDescriptor::EMPTY);
-        }
         let slots = ptr::addr_of_mut!((*destination).slots).cast::<BlockSlot>();
         for index in 0..BLOCK_SLOT_COUNT {
             slots.add(index).write(BlockSlot::new());

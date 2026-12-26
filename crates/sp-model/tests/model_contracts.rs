@@ -5,11 +5,10 @@ use std::collections::BTreeMap;
 use sp_model::{
     ChannelLayout, Endpoint, EndpointId, GainDb, HotPlugin, MAX_RACKS, MidiController, MidiMapping,
     MidiMappingId, NormalizedParameters, NormalizedValue, PageId, ParameterAddress, ParameterId,
-    PhysicalChannels, PluginArchitecture, PluginBusConfiguration, PluginBusMetadata,
-    PluginClassScanMetadata, PluginDescriptor, PluginFingerprint, PluginIdentity, PluginInstanceId,
-    PluginParameterMetadata, PluginScanMetadata, PluginScanOutcome, PluginSlot, Rack, RackBypass,
-    RackGain, RackId, RackMute, RackPage, RackTopology, Scene, SceneId, SceneParameterTransition,
-    SceneParameterValue, Session, SlotBypass, SlotSidechain, Source, SourceId, ValidationError,
+    PhysicalChannels, PluginDescriptor, PluginFingerprint, PluginIdentity, PluginInstanceId,
+    PluginParameterMetadata, PluginSlot, Rack, RackBypass, RackGain, RackId, RackMute, RackPage,
+    RackTopology, Scene, SceneId, SceneParameterTransition, SceneParameterValue, Session,
+    SlotBypass, SlotSidechain, Source, SourceId, ValidationError,
 };
 
 fn valid_session() -> Session {
@@ -421,24 +420,17 @@ fn persisted_sessions_require_an_explicit_supported_version() {
 }
 
 #[test]
-fn alpha_validation_rejects_persisted_parallel_and_discrete_topologies() {
-    let mut parallel = valid_session();
-    parallel.racks[0].topology = RackTopology::Parallel;
-    assert!(matches!(
-        parallel.validate_for_alpha(),
-        Err(ValidationError::UnsupportedRackTopology {
-            topology: RackTopology::Parallel
-        })
-    ));
+fn persisted_parallel_and_discrete_topologies_are_refused() {
+    let session = serde_json::to_value(valid_session()).unwrap();
+    assert!(serde_json::from_value::<Session>(session.clone()).is_ok());
 
-    let mut discrete = valid_session();
-    discrete.sources[0].layout = ChannelLayout::Discrete { channels: 2 };
-    assert!(matches!(
-        discrete.validate_for_alpha(),
-        Err(ValidationError::UnsupportedChannelLayout {
-            layout: ChannelLayout::Discrete { channels: 2 }
-        })
-    ));
+    let mut parallel = session.clone();
+    parallel["racks"][0]["topology"] = "parallel".into();
+    assert!(serde_json::from_value::<Session>(parallel).is_err());
+
+    let mut discrete = session;
+    discrete["sources"][0]["layout"] = serde_json::json!({"kind": "discrete", "channels": 2});
+    assert!(serde_json::from_value::<Session>(discrete).is_err());
 }
 
 #[test]
@@ -454,53 +446,4 @@ fn alpha_validation_rejects_unsupported_channel_conversion() {
             ..
         })
     ));
-}
-
-#[test]
-fn scan_metadata_round_trips_without_vst3_sdk_types() {
-    let metadata = PluginScanMetadata {
-        version: sp_model::PLUGIN_SCAN_METADATA_VERSION,
-        architecture: PluginArchitecture::Universal,
-        outcome: PluginScanOutcome::Supported,
-        classes: vec![PluginClassScanMetadata {
-            identity: PluginIdentity {
-                vendor: "Acme".into(),
-                name: "Filter".into(),
-                unique_id: "acme.filter".into(),
-            },
-            version: "1.2.3".into(),
-            buses: PluginBusConfiguration {
-                inputs: vec![PluginBusMetadata {
-                    index: 0,
-                    channels: 2,
-                    main: true,
-                    event: false,
-                }],
-                outputs: vec![PluginBusMetadata {
-                    index: 0,
-                    channels: 2,
-                    main: true,
-                    event: false,
-                }],
-            },
-            parameters: vec![PluginParameterMetadata {
-                id: 74,
-                name: "Cutoff".into(),
-                short_name: "Cut".into(),
-                unit: "Hz".into(),
-                default_normalized: Some(0.5),
-                step_count: 0,
-                automatable: true,
-                read_only: false,
-                bypass: false,
-            }],
-            editor_supported: true,
-            sidechain_capable: true,
-        }],
-        detail: None,
-    };
-
-    let encoded = serde_json::to_string(&metadata).expect("serialize scan metadata");
-    let decoded: PluginScanMetadata = serde_json::from_str(&encoded).expect("deserialize metadata");
-    assert_eq!(decoded, metadata);
 }

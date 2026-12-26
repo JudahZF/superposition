@@ -113,10 +113,6 @@ pub enum TunnelError {
 pub struct TunnelStatus {
     /// Adoption, PTP clock state, registration, master role and media statistics.
     pub device: DeviceStatus,
-    /// Tunnel cycles since the device started. They run only while it is in a system.
-    pub cycles: u64,
-    /// The size of the last cycle (12 or 24 frames), or `None` before the first.
-    pub cycle_frames: Option<usize>,
 }
 
 impl TunnelStatus {

@@ -55,6 +55,7 @@ pub(crate) fn runtime(scans: Vec<CachedScan>) -> ProductRuntime {
         workers: BTreeMap::new(),
         editor_requests: BTreeSet::new(),
         diagnostics: Vec::new(),
+        generation: 0,
         pending_parameter_updates: BTreeMap::new(),
         maintenance_events_tx,
         maintenance_events_rx,
@@ -173,7 +174,6 @@ fn quiescent_worker(task_id: u64) -> RetainedWorker {
         recovery_failed: false,
         recovery_recorded: false,
         restart_budget: RestartBudget::default(),
-        suspected_slot: None,
         latency_samples: 0,
         restart_flags: 0,
         parameter_mirror_incomplete: false,
@@ -282,10 +282,13 @@ fn unload_after_spawn_retains_banks_until_both_children_are_reaped() {
     let mut runtime = runtime(Vec::new());
     runtime.workers.insert(0, quiescent_worker(9));
     let child = HelperLaunch::native(HelperKind::PluginWorker, "/bin/sleep", vec!["5".to_owned()]);
-    let old_pid = runtime.processes.launch(&child).expect("old child");
-    let new_pid = runtime
+    let (old_pid, _old_pipes) = runtime
         .processes
-        .launch(&child)
+        .launch_with_pipes(&child)
+        .expect("old child");
+    let (new_pid, _new_pipes) = runtime
+        .processes
+        .launch_with_pipes(&child)
         .expect("spawned replacement");
     let maintenance = runtime
         .workers
@@ -317,8 +320,14 @@ fn reaped_replacement_cannot_be_installed_even_when_ready() {
     let mut runtime = runtime(Vec::new());
     runtime.workers.insert(0, quiescent_worker(9));
     let child = HelperLaunch::native(HelperKind::PluginWorker, "/bin/sleep", vec!["5".to_owned()]);
-    let old_pid = runtime.processes.launch(&child).expect("old child");
-    let new_pid = runtime.processes.launch(&child).expect("replacement child");
+    let (old_pid, _old_pipes) = runtime
+        .processes
+        .launch_with_pipes(&child)
+        .expect("old child");
+    let (new_pid, _new_pipes) = runtime
+        .processes
+        .launch_with_pipes(&child)
+        .expect("replacement child");
     let session = fake_session(&mut runtime, new_pid);
     runtime
         .processes

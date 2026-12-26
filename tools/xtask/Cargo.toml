@@ -10,10 +10,7 @@ repository.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sp-midi = { path = "../../crates/sp-midi" }
-sp-shared-memory = { path = "../../crates/sp-shared-memory" }
 sp-shared-memory-os = { path = "../../crates/sp-shared-memory-os" }
-sp-supervisor = { path = "../../crates/sp-supervisor" }
 
 [lints]
 workspace = true

@@ -106,24 +106,9 @@ impl MainThreadEditorHandle {
         self.editor()?.get_editor_size()
     }
 
-    /// Whether the native editor accepts host-driven resizing.
-    pub fn editor_can_resize(&self) -> bool {
-        self.editor().is_ok_and(|editor| editor.editor_can_resize())
-    }
-
     /// Resize the native editor and return its accepted dimensions.
     pub fn resize_editor(&self, width: i32, height: i32) -> Result<(i32, i32)> {
         self.editor()?.resize_editor(width, height)
-    }
-
-    /// Offer a content scale factor; return whether the editor accepted it.
-    pub fn set_editor_scale_factor(&self, factor: f32) -> Result<bool> {
-        self.editor()?.set_editor_scale_factor(factor)
-    }
-
-    /// Take a pending resize request from the native editor.
-    pub fn take_editor_resize_request(&self) -> Option<(i32, i32)> {
-        self.editor().ok()?.take_editor_resize_request()
     }
 
     /// Fire the editor's due Linux `IRunLoop` timers and dispatch its ready file descriptors.
@@ -183,13 +168,6 @@ impl MainThreadService {
             sync.refresh_observer(&mirror, max.min(128));
         }
         mirror.take_observer(max)
-    }
-
-    /// Number of callback updates for IDs absent from the load-time parameter registry.
-    pub fn unknown_parameter_id_count(&self) -> u64 {
-        self.parameter_mirror
-            .upgrade()
-            .map_or(0, |mirror| mirror.unknown_id_count())
     }
 
     /// Cumulative updates that could not enter the mirror (unknown IDs, invalid values, or
@@ -719,7 +697,6 @@ pub struct DataExchangeBlock {
     /// Queue-local block identifier.
     pub block_id: u32,
     /// Complete block payload.
-    #[serde(with = "crate::process_isolation::state_codec")]
     pub data: Vec<u8>,
 }
 
@@ -1600,27 +1577,6 @@ impl Plugin {
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .set_parameter_at(id, value, sample_offset)
-    }
-
-    /// Audio-thread automation path: queue a processor point without invoking the controller
-    /// or user callback. Values are validated on the control thread before commands enter the
-    /// playback rings; this defensive check keeps direct internal callers honest.
-    pub(crate) fn queue_processor_parameter_at(
-        &mut self,
-        id: u32,
-        value: f64,
-        sample_offset: i32,
-    ) -> Result<()> {
-        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-            return Err(Error::InvalidParameter(format!(
-                "Value {} is out of range [0.0, 1.0]",
-                value
-            )));
-        }
-        self.internal
-            .as_mut()
-            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
-            .queue_processor_parameter_at(id, value, sample_offset)
     }
 
     /// Change the transport tempo (beats per minute) advertised to the plugin in the host
@@ -2542,8 +2498,8 @@ impl Plugin {
 
     /// Get a `Send` handle for draining emitted MIDI from another thread without locking the
     /// audio thread (see [`OutputMidiConsumer`]). Returns `None` for an unloaded plugin or the
-    /// process-isolation path. Useful with [`RealtimePluginRunner`](crate::RealtimePluginRunner):
-    /// take the handle, move the plugin into the runner, and poll it from your UI thread while
+    /// process-isolation path. Useful when the audio thread owns the plugin:
+    /// take the handle, move the plugin to that thread, and poll it from your UI thread while
     /// the audio thread renders.
     pub fn output_midi_handle(&self) -> Option<OutputMidiConsumer> {
         self.internal.as_ref().and_then(|i| i.output_midi_handle())
@@ -2719,14 +2675,12 @@ impl Plugin {
     }
 
     /// How many times this plugin has been recovered (helper respawned + reloaded), via either
-    /// [`Self::recover`] or automatic recovery ([`Vst3HostBuilder::auto_recover_plugins`]).
+    /// [`Self::recover`] or automatic recovery.
     ///
     /// A recovery reloads the plugin from defaults — parameter values and loaded state are NOT
     /// replayed. With auto-recover on, a crash is otherwise invisible (the call returns `Ok`),
     /// so poll this count to detect that a reset happened and re-apply a saved
     /// [`save_state`](Self::save_state) snapshot.
-    ///
-    /// [`Vst3HostBuilder::auto_recover_plugins`]: crate::Vst3HostBuilder::auto_recover_plugins
     pub fn recovery_count(&self) -> u64 {
         self.internal
             .as_ref()
@@ -2759,7 +2713,7 @@ impl Plugin {
 
     /// Recover a process-isolated plugin whose helper has crashed.
     ///
-    /// When an isolated plugin's helper process dies, calls return [`Error::PluginCrashed`]
+    /// When an isolated plugin's helper process dies, calls return an error
     /// and the host itself stays alive. This respawns the helper and reloads the plugin
     /// from the same path and audio settings, restarting processing if it was running.
     ///
@@ -3031,8 +2985,6 @@ mod main_thread_editor_tests {
         };
         assert!(handle.get_editor_size().is_err());
         assert!(handle.close_editor().is_err());
-        assert!(!handle.editor_can_resize());
-        assert_eq!(handle.take_editor_resize_request(), None);
     }
 }
 

@@ -10,18 +10,10 @@ use serde::Serialize;
 use sp_model::{PluginArchitecture, PluginScanMetadata, PluginScanOutcome};
 use sp_vst3::{Vst3Architecture, Vst3BundleInfo, Vst3BundlePath, inspect_bundle_layout};
 
-#[cfg(feature = "sdk")]
 use sp_vst3::{
     adapter::{ProcessingFormat, Vst3ClassSelection},
     sdk::{HostSdkRackFactory, SDK_MAX_FRAMES},
 };
-
-/// Request passed to the scanner before it inspects a VST3 bundle.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ScanRequest {
-    /// Bundle path that must be inspected outside the application process.
-    pub bundle: Vst3BundlePath,
-}
 
 /// Machine-readable result emitted by the disposable scanner helper.
 #[derive(Debug, Serialize)]
@@ -155,7 +147,6 @@ fn report_for_info(info: Vst3BundleInfo, sdk_enumerate: bool) -> ScanReport {
 ///
 /// The SDK adapter remains confined to this disposable process. It selects classes while inactive
 /// and never starts audio processing or opens a native editor during scan.
-#[cfg(feature = "sdk")]
 fn scan_with_sdk(info: Vst3BundleInfo, architecture: PluginArchitecture) -> ScanReport {
     let bundle = Vst3BundlePath::new(info.path.clone());
     let factory = HostSdkRackFactory;
@@ -211,19 +202,6 @@ fn scan_with_sdk(info: Vst3BundleInfo, architecture: PluginArchitecture) -> Scan
         }
     }
     report(info.path, metadata, true)
-}
-
-#[cfg(not(feature = "sdk"))]
-fn scan_with_sdk(info: Vst3BundleInfo, architecture: PluginArchitecture) -> ScanReport {
-    report(
-        info.path,
-        metadata_with_detail(
-            architecture,
-            PluginScanOutcome::SdkError,
-            "scanner helper was built without the sdk feature",
-        ),
-        true,
-    )
 }
 
 fn invalid_report(bundle: PathBuf) -> ScanReport {

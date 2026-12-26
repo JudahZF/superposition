@@ -211,7 +211,7 @@ fn check(blocks: &[RecordedBlock], first: u64, total: u64) -> u64 {
     checked
 }
 
-/// Plan section 05 phase 3: the samples of all 64 routed channels pass the Tunnel flow into
+/// The samples of all 64 routed channels pass the Tunnel flow into
 /// "Superposition inputs", a passthrough renderer and the flow from "Superposition outputs"
 /// bit-exact, and arrive at the recorder after the two flow latencies plus the session's
 /// added latency. No block underruns or overruns, and nothing allocates in a cycle.

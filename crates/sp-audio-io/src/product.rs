@@ -15,7 +15,7 @@ use std::{
 use rtrb::{Consumer, Producer, RingBuffer};
 use sp_engine::{MixerLane, PreparedGraph, RackMeterSnapshot, RackSettings, RealtimeRackMixer};
 use sp_midi::{
-    BoundedMidiEvents, MAX_SCENE_PARAMETERS, MidiInput, MidiLearnTable, MidiMappingReceiver,
+    BoundedMidiEvents, MAX_SCENE_PARAMETERS, MidiLearnTable, MidiMappingReceiver,
     MidiMappingTarget, MidirInput, SceneParameterTarget, ScenePlayer, SceneRampBlock,
     map_controller_to_target, sample_offset_for_timestamp, scene_index_for_program,
 };
@@ -41,18 +41,6 @@ enum ProductCommand {
         slot: usize,
         parameter_id: u32,
         normalized: f32,
-    },
-    SetRackGain {
-        rack: usize,
-        gain: f32,
-    },
-    SetRackMuted {
-        rack: usize,
-        muted: bool,
-    },
-    SetRackBypassed {
-        rack: usize,
-        bypassed: bool,
     },
     SetRackControls {
         rack: usize,
@@ -124,14 +112,6 @@ pub struct ProductControlReceiver {
     scene_sets: Consumer<Box<SceneSet>>,
     retired_scene_sets: Producer<Box<SceneSet>>,
     applied_scene_sets: Arc<AtomicU64>,
-}
-
-impl ProductControlReceiver {
-    /// Reports queued control work without consuming it.
-    #[must_use]
-    pub fn has_pending_command(&self) -> bool {
-        !self.consumer.is_empty()
-    }
 }
 
 impl ProductControl {
@@ -298,21 +278,6 @@ impl ProductControl {
             parameter_id,
             value: normalized,
         }))
-    }
-
-    /// Changes one rack's linear gain at the next block boundary.
-    pub fn set_rack_gain(&mut self, rack: usize, gain: f32) -> bool {
-        self.push(ProductCommand::SetRackGain { rack, gain })
-    }
-
-    /// Changes one rack's mute state at the next block boundary.
-    pub fn set_rack_muted(&mut self, rack: usize, muted: bool) -> bool {
-        self.push(ProductCommand::SetRackMuted { rack, muted })
-    }
-
-    /// Changes one rack's latency-matched bypass state at the next block boundary.
-    pub fn set_rack_bypassed(&mut self, rack: usize, bypassed: bool) -> bool {
-        self.push(ProductCommand::SetRackBypassed { rack, bypassed })
     }
 
     /// Changes a rack's gain, mute, and bypass together at the next block boundary.
@@ -614,12 +579,6 @@ impl ProductTelemetry {
                 .get(rack)?
                 .take(self.racks[rack].snapshot().rms),
         )
-    }
-
-    /// Returns the latest post-processing output meter for one rack.
-    #[must_use]
-    pub fn rack_meter(&self, rack: usize) -> Option<RackMeterSnapshot> {
-        self.rack_output_meter(rack)
     }
 
     /// Returns the latest final-output meter.
@@ -1187,15 +1146,6 @@ impl ProductRenderer {
                         break;
                     }
                 }
-                ProductCommand::SetRackGain { rack, gain } => {
-                    self.mixer.set_rack_gain(rack, gain);
-                }
-                ProductCommand::SetRackMuted { rack, muted } => {
-                    self.mixer.set_rack_muted(rack, muted);
-                }
-                ProductCommand::SetRackBypassed { rack, bypassed } => {
-                    self.mixer.set_rack_bypassed(rack, bypassed);
-                }
                 ProductCommand::SetRackControls {
                     rack,
                     gain,
@@ -1476,9 +1426,7 @@ impl ProductRenderer {
         let Some(midi) = self.midi.as_mut() else {
             return 0;
         };
-        if midi.drain_into(&mut self.midi_events).is_err() {
-            return 0;
-        }
+        midi.drain_into(&mut self.midi_events);
         let block_end = midi.micros_since_open();
         let block_duration = u64::try_from(frames)
             .unwrap_or(u64::MAX)
@@ -1593,70 +1541,6 @@ impl ProductRenderer {
                     .store(snapshot.gate_closed_blocks, Ordering::Release);
             }
         }
-    }
-
-    fn render_samples(
-        &mut self,
-        input: &[f32],
-        output: &mut [f32],
-        frames: usize,
-    ) -> RenderDisposition {
-        let samples = frames.saturating_mul(2);
-        if samples > 512 || input.len() < samples || output.len() < samples {
-            output.fill(0.0);
-            return RenderDisposition::Silence;
-        }
-        // Every rack hears the same stereo input here, so it is metered once.
-        // A non-finite input sample counts as silence.
-        let snapshot = sp_engine::stereo_meter::<true>(input, frames);
-        for rack in 0..self.mixer.prepared_graph().rack_count() {
-            self.telemetry.input_racks[rack].publish(snapshot);
-            self.ui_input_meters[rack].publish(&self.telemetry.ui_input_racks[rack], snapshot);
-        }
-        for events in self.automation.iter_mut() {
-            events.clear();
-        }
-        self.service_control();
-        let midi_count = self.collect_midi(frames);
-        self.service_scene(frames);
-        if let Some(dispatcher) = self.dispatcher.as_mut() {
-            let deadline = Duration::from_nanos(
-                u64::try_from(frames)
-                    .unwrap_or(u64::MAX)
-                    .saturating_mul(1_000_000_000)
-                    .saturating_mul(3)
-                    / (u64::from(self.sample_rate) * 4),
-            );
-            dispatcher.process_block_with_events(
-                input,
-                Some(&self.mixer.sidechain_sources(input, 2)),
-                &self.wire_midi[..midi_count],
-                &self.automation,
-                frames,
-                deadline,
-            );
-            dispatcher.apply_to_mixer(&mut self.mixer);
-            let sources = dispatcher.sources();
-            if self
-                .mixer
-                .render_block(input, &sources, output, frames)
-                .is_ok()
-            {
-                self.sample_clock = self
-                    .sample_clock
-                    .saturating_add(u64::try_from(frames).unwrap_or(u64::MAX));
-                self.publish_telemetry();
-                return RenderDisposition::Rendered;
-            }
-        } else if self.mixer.render_block(input, &[], output, frames).is_ok() {
-            self.sample_clock = self
-                .sample_clock
-                .saturating_add(u64::try_from(frames).unwrap_or(u64::MAX));
-            self.publish_telemetry();
-            return RenderDisposition::Rendered;
-        }
-        output.fill(0.0);
-        RenderDisposition::Silence
     }
 
     fn render_multichannel(
@@ -1788,13 +1672,13 @@ impl ProductRenderer {
     }
 }
 
+/// The routed path with no input device. Only the macOS endpoint's callback-retirement tests use
+/// it: their fake stream drives an [`OutputRenderer`].
 impl OutputRenderer for ProductRenderer {
     fn render(&mut self, mut output: InterleavedStereoF32<'_>) -> RenderDisposition {
         let frames = output.frames().as_u32() as usize;
-        let input = [0.0_f32; 512];
-        // Legacy output-only fallback intentionally renders silence at the input boundary.
         self.timed_render(frames, |renderer| {
-            renderer.render_samples(&input, output.samples_mut(), frames)
+            renderer.render_multichannel(&[], 0, output.samples_mut(), 2, frames)
         })
     }
 }
@@ -1817,7 +1701,7 @@ impl MultiChannelDuplexRenderer for ProductRenderer {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, atomic::Ordering};
 
     use sp_engine::{PreparedGraph, RackMeterSnapshot};
     use sp_midi::{
@@ -1833,7 +1717,7 @@ mod tests {
     use sp_shared_memory::{
         BLOCK_EVENT_PARAMETER, BLOCK_EVENT_SLOT_BYPASS, BlockEvent, MAX_EVENTS,
     };
-    use sp_shared_memory_os::SharedMemoryRegion;
+    use sp_shared_memory_os::{RackRecoverySignal, SharedMemoryRegion};
 
     use super::{
         PreparedProductScene, ProductControl, ProductRenderer, UiMeterAccumulator, UiMeterWindow,
@@ -2055,12 +1939,17 @@ mod tests {
     /// declares it, marks that slot in the request, and reports its own load.
     #[test]
     fn product_callback_publishes_slot_sidechains_and_reports_its_load() {
-        let region = match SharedMemoryRegion::create(1) {
-            Ok(region) => region,
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
-            Err(error) => panic!("region: {error}"),
+        let regions = match [SharedMemoryRegion::create(1), SharedMemoryRegion::create(2)] {
+            [Ok(active), Ok(inactive)] => [active, inactive],
+            [Err(error), _] | [_, Err(error)]
+                if error.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                return;
+            }
+            [Err(error), _] | [_, Err(error)] => panic!("regions: {error}"),
         };
-        let bank = SharedMemoryRegion::open(region.name()).expect("inspection mapping");
+        let bank = SharedMemoryRegion::open(regions[0].name()).expect("inspection mapping");
+        let mappings = vec![(0, regions, 0, Arc::new(RackRecoverySignal::new()))];
         let mut session = Session::new();
         session.sources.push(Source {
             id: SourceId("in".into()),
@@ -2112,7 +2001,7 @@ mod tests {
         });
         let mut renderer = ProductRenderer::new(PreparedGraph::compile(&session).unwrap());
         renderer.dispatcher =
-            Some(RackSharedMemoryDispatcher::new(vec![region]).expect("dispatcher"));
+            Some(RackSharedMemoryDispatcher::with_rack_banks(mappings).expect("dispatcher"));
         let input = [0.25, -0.25, 0.5, -0.5].repeat(32);
         let mut output = [0.0; 32 * 2];
         MultiChannelDuplexRenderer::render(

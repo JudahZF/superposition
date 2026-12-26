@@ -18,8 +18,7 @@ aggregate clocked by the output device. The product client format is interleaved
 32-, 64-, 128-, or 256-frame block size supported by the selected devices.
 When an input is selected, the callback captures it with `AudioUnitRender`
 before dispatching to the Rust renderer. Per-rack mono/stereo routes select physical
-channels 1–64 and are validated before activation. The output-only
-`AudioEndpoint::start` path on the default device remains stereo. Separate-device
+channels 1–64 and are validated before activation. Separate-device
 aggregate operation and long-run timing remain unverified; see
 [live validation](live-validation.md).
 
@@ -75,7 +74,7 @@ current active bank index and refuses an unfinished handoff.
 
 `SharedMemoryRegion` maps exactly `size_of::<SharedBank>()` bytes with `PROT_READ | PROT_WRITE` and `MAP_SHARED`. The creator obtains a nonce-qualified name with `O_RDWR | O_CREAT | O_EXCL` and sizes the object with `ftruncate`. `bank_init` constructs a boxed `SharedBank` field by field, then the creator copies the fully initialized bank into its exclusive mapping before publishing the name. Replacement reset uses the same boxed construction and copies only after the old worker has exited. A name collision is retried; the creator never unlinks an unknown pre-existing object.
 
-A worker-side opener uses `shm_open` on the provided NUL-free UTF-8 name, calls `fstat` before `mmap`, and requires the backing object length to equal the exact VM-page-rounded `size_of::<SharedBank>()` established by the creator. An undersized, oversized, or otherwise incompatible object returns `InvalidData` before the code dereferences a mapping, preventing a truncated object from causing a SIGBUS during header validation. After mapping the fixed `SharedBank` prefix, it validates the header/topology and every raw slot state. Each active slot must carry a valid request ticket and bounded payload/event offsets; its owner, completion ticket, and partial or complete monotonic timing must match the published state. A malformed state or payload is rejected as `InvalidData` before the bank is exposed. The C shim supplies the typed third argument required by the variadic POSIX creation call and the typed `fstat` length result; it does not add a separate allocation or ownership layer.
+A worker-side opener uses `shm_open` on the provided NUL-free UTF-8 name, calls `fstat` before `mmap`, and requires the backing object length to equal the exact VM-page-rounded `size_of::<SharedBank>()` established by the creator. An undersized, oversized, or otherwise incompatible object returns `InvalidData` before the code dereferences a mapping, preventing a truncated object from causing a SIGBUS during header validation. After mapping the fixed `SharedBank` prefix, it validates the header and every raw slot state. Each active slot must carry a valid request ticket and bounded payload/event offsets; its owner, completion ticket, and partial or complete monotonic timing must match the published state. A malformed state or payload is rejected as `InvalidData` before the bank is exposed. The C shim supplies the typed third argument required by the variadic POSIX creation call and the typed `fstat` length result; it does not add a separate allocation or ownership layer.
 
 The mapping pointer is held as `NonNull<SharedBank>`. `bank()` exposes only the safe protocol API, and `bank_mut()` requires exclusive access to that process's `SharedMemoryRegion`; cross-process plain-payload ownership is still controlled by the slot atomics, not by Rust's local borrow checker. `SharedMemoryRegion` is `Send` because moving its sole Rust owner transfers exclusive access to the mapping. It is deliberately not `Sync`: callers may not invent concurrent Rust aliases to a mapped bank.
 
@@ -140,11 +139,10 @@ No waiter is a normal result. Other wake errors and maximum observed wake-call
 ticks are recorded atomically. This narrowly scoped kernel wake is a deliberate
 addition to the callback contract, not permission to wait on a synchronization
 primitive. The underlying kernel call is not a hard real-time guarantee; live
-timing evidence must include its cost. The shared-memory ABI is version 11 and
-requires matching app/helpers. Version 11 carries the host's read deadline in
-each request, as a tick offset from its publication (`deadline_offset_ticks`;
-zero keeps the one-block rule). Version 10 adds a segment's own latency and its
-chain-link failure count to the bank header. Version 9 raised the rack capacity from 8 to 64; every
+timing evidence must include its cost. The shared-memory ABI has a
+version and requires matching app/helpers. Each request carries the host's read
+deadline as a tick offset from its publication (`deadline_offset_ticks`; zero keeps
+the one-block rule). Every
 per-rack callback array is preallocated for 64, and per-block telemetry visits all 64
 slots with bounded, allocation-free work. Live timing evidence so far covers eight racks. The dispatcher deadline and failure criteria are
 unchanged. On a miss,
@@ -216,8 +214,7 @@ input delayed by the plug-in's latency instead of its output. Each change betwee
 the two, including the join after warmup, fades over 16 samples. Rack latency
 therefore counts bypassed plug-ins. Each worker preallocates this history for
 65,536 frames of latency per slot (about 4.2 MiB); a plug-in reporting more
-passes silence while unheard. A slot suspected in a worker fault is deactivated
-in the replacement worker rather than bypassed, so it does not run. Rerouting a
+passes silence while unheard. Rerouting a
 rack's hardware channels uses the same path with every rack kept, so the move takes
 effect on the next block with no restart.
 Nothing in this path allocates, frees, or locks on the callback.

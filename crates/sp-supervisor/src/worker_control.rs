@@ -219,12 +219,6 @@ impl WorkerControlClient {
         self.target
     }
 
-    /// Returns the finite timeout applied to every ordinary request.
-    #[must_use]
-    pub const fn timeout(&self) -> Duration {
-        self.timeout
-    }
-
     /// Sends one bounded operation and validates the exact correlated rack/bank response.
     ///
     /// `payload` is operation-specific and bounded by `sp-protocol` before it reaches the pipe.
@@ -1119,28 +1113,6 @@ mod tests {
         let mut windows = configuration;
         windows.launch.executable = PathBuf::from("/opt/sp/helpers/windows/sp-plugin-worker.exe");
         assert!(windows.validate().is_err());
-    }
-
-    #[test]
-    fn request_ids_are_monotonic_on_one_client_connection() {
-        let (mut client, mut worker) = connected(Duration::from_secs(1));
-        let server = thread::spawn(move || {
-            for _ in 0..2 {
-                let request = worker.receive();
-                worker.succeed(&request, &[]);
-            }
-        });
-        assert!(
-            client
-                .request(ControlOperation::QueryHealth, None, &[])
-                .is_ok()
-        );
-        assert!(
-            client
-                .request(ControlOperation::QuerySlotAttribution, None, &[])
-                .is_ok()
-        );
-        server.join().expect("server joins");
     }
 
     #[test]

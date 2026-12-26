@@ -15,9 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sp_rack_lane::{
-    FaderBlock, FaderSettings, LaneFader, LaneFallback, LaneLayout, MIN_TRANSITION_FRAMES, RackLane,
-};
+use sp_rack_lane::{FaderBlock, FaderSettings, LaneFader, LaneFallback, LaneLayout, RackLane};
 use sp_shared_memory::{BlockRequest, BlockTiming};
 use sp_shared_memory_os::{
     MonotonicClock, RackRecoverySignal, RackRecoveryState, SharedMemoryRegion, reset_reaped_region,
@@ -362,11 +360,6 @@ impl RackControl {
         self.counters
     }
 
-    /// The segments, first to last.
-    pub fn segment_specs(&self) -> impl Iterator<Item = SegmentSpec> + '_ {
-        self.segments.iter().map(|segment| segment.spec)
-    }
-
     /// Makes segment `index`'s worker stop serving without exiting (threads only).
     pub fn hang_segment(&self, index: usize) {
         if let Some(worker) = self.segments[index].worker.as_ref() {
@@ -544,7 +537,6 @@ impl Insert {
                 bypassed: false,
                 latency_frames: 0,
                 dry_fallback: true,
-                transition_frames: MIN_TRANSITION_FRAMES,
             },
             channels: match layout {
                 LaneLayout::Mono => 1,

@@ -298,11 +298,8 @@ fn a_hung_worker_closes_the_rack_until_its_replacement_plays() {
     assert_eq!(rig.control.counters().replacements, 1);
     assert_eq!(rig.insert.lane().telemetry().deadline_misses, 1);
     assert_eq!(
-        rig.insert
-            .lane()
-            .recovery()
-            .map(|recovery| recovery.state()),
-        Some(RackRecoveryState::Idle),
+        rig.insert.lane().recovery().state(),
+        RackRecoveryState::Idle,
         "the handoff finished and the retired bank is ready again"
     );
     rig.control.stop();

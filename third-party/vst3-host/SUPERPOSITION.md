@@ -1,9 +1,10 @@
 # Local host integration patch
 
-This directory contains the runtime source of the MIT-licensed `vst3-host` 0.9.0
-crate from crates.io. The upstream license and README are retained. The root
-workspace uses this copy through `[patch.crates-io]`; the global Cargo registry
-cache is not modified.
+This directory contains part of the runtime source of the MIT-licensed
+`vst3-host` 0.9.0 crate from crates.io. The upstream license is retained; the
+README is in the [upstream repository](https://github.com/HelgeSverre/rust-vst3-host/).
+The root workspace uses this copy through `[patch.crates-io]`; the global Cargo
+registry cache is not modified.
 
 Upstream source commit: `ed054908cfe057694d8cf037d0c39dfb5eb4c2ca`.
 Original crate archive SHA-256:
@@ -69,6 +70,32 @@ moving spectrum and active native meters. Separate 30-second checks at 32 and
 64 frames passed without audio deadline misses or recovery. All 1,812/1,941
 queued messages were accepted respectively; each run recorded seven queue-full
 message drops. This does not certify arbitrary plug-ins or sustained timing.
+
+Removed from the upstream source, because Superposition never calls it. Remove it
+again after a rebase:
+
+- Whole files: `README.md`, `src/process_isolation.rs`,
+  `src/internal/isolated_plugin_impl.rs`, `src/bin/` (`vst3-host-helper.rs`,
+  `vst3-host-probe.rs`), `src/playback.rs`, `src/realtime.rs`, `src/transport.rs`,
+  `src/window.rs`, `src/embed.rs`, `src/simple.rs`, `src/midi_input.rs`, and
+  `src/backends/`.
+- `src/host.rs`: `discover_plugins_safe`, `probe_plugin`, `ProbeResult`,
+  `load_plugin_isolated`, `clamp_output_channels`, the isolation, helper,
+  recovery and probe-timeout fields and builder options, and the `cpal-backend`
+  `impl` block (`play`, `play_with_input`, `play_realtime`).
+- `src/audio.rs`: `PeakMeter`, `RmsWindow`, `AudioStream`, `AudioBackend`,
+  `write_wav`, `read_wav`, `InputSource`, `SignalSource`, and their tests.
+- `src/discovery.rs`: `DEFAULT_PROBE_TIMEOUT` and the crash-resistant discovery
+  section, from `SafeDiscoverySkip` to `discover_plugins_safe`.
+- `src/error.rs`: `PluginCrashed`, `PluginTimeout`, `AudioBackendError`,
+  `ProcessError`, and `IoError`.
+- `src/lib.rs`: the modules, re-exports and prelude entries for all of these.
+- `src/plugin.rs`: the crate-private `Plugin::queue_processor_parameter_at`.
+- `src/plugin.rs` and `src/audio.rs`: the two `serde(with = ...)` attributes that
+  name codecs in `process_isolation.rs`.
+- `Cargo.toml`: the `readme` key, `[features]`, both `[[bin]]` entries, all
+  dev-dependencies, and the `cpal`, `egui`, `midir`, `raw-window-handle`, `rtrb`,
+  `xcb`, `winapi`, `objc2`, `objc2-app-kit` and `objc2-foundation` dependencies.
 
 Focused tests (no audio device or native window):
 

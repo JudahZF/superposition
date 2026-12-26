@@ -82,11 +82,6 @@ impl PortServer {
         self.size
     }
 
-    /// The IDs of the connected peers, in connection order.
-    pub fn peer_ids(&self) -> impl Iterator<Item = u16> + '_ {
-        self.peers.iter().map(|peer| peer.id)
-    }
-
     /// Serves peers until `poll` or `accept` fails, and returns that error.
     pub fn run(&mut self) -> io::Error {
         loop {

@@ -1,8 +1,6 @@
 //! The Superposition Tunnel device: lives longer than one audio session.
 
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rtrb::{Consumer, Producer, RingBuffer};
 use sp_audio_io::{AudioDeviceCapabilities, AudioDeviceId, AudioDeviceInfo};
@@ -21,21 +19,12 @@ const COMMAND_RING: usize = 4;
 /// Network sides that the network thread may give back before the control thread drops them.
 const RETIRED_RING: usize = 4;
 
-/// Counters that the network thread writes and the control thread reads.
-#[derive(Debug, Default)]
-struct Cycles {
-    count: AtomicU64,
-    /// The frames of the last cycle; 0 before the first.
-    frames: AtomicUsize,
-}
-
 /// The device's [`AudioApp`]: runs the attached session's network side, or plays silence.
 struct DeviceApp {
     session: Option<NetworkSide>,
     /// `Some` attaches a session, `None` detaches the current one.
     commands: Consumer<Option<NetworkSide>>,
     retired: Producer<NetworkSide>,
-    cycles: Arc<Cycles>,
 }
 
 impl AudioApp for DeviceApp {
@@ -44,10 +33,6 @@ impl AudioApp for DeviceApp {
     ///
     /// Real-time: no allocation, no free, no lock, no wait.
     fn process(&mut self, block: &mut Block<'_>) {
-        self.cycles
-            .count
-            .store(self.cycles.count.load(Relaxed).wrapping_add(1), Relaxed);
-        self.cycles.frames.store(block.frames(), Relaxed);
         while !self.retired.is_full() {
             let Ok(command) = self.commands.pop() else {
                 break;
@@ -86,7 +71,6 @@ impl AppLink {
 pub struct TunnelDevice {
     device: Mutex<Device>,
     link: Mutex<AppLink>,
-    cycles: Arc<Cycles>,
     endpoints: Endpoints,
     channels: TunnelChannels,
     name: String,
@@ -121,12 +105,10 @@ impl TunnelDevice {
         device_config.endpoints = endpoints.decls(channels);
         let (commands_tx, commands_rx) = RingBuffer::new(COMMAND_RING);
         let (retired_tx, retired_rx) = RingBuffer::new(RETIRED_RING);
-        let cycles = Arc::new(Cycles::default());
         let app = DeviceApp {
             session: None,
             commands: commands_rx,
             retired: retired_tx,
-            cycles: Arc::clone(&cycles),
         };
         let device = Device::start(device_config, &config.directory, Box::new(app))?;
         Ok(Self {
@@ -135,7 +117,6 @@ impl TunnelDevice {
                 commands: commands_tx,
                 retired: retired_rx,
             }),
-            cycles,
             endpoints,
             channels,
             name: config.name.clone(),
@@ -167,23 +148,15 @@ impl TunnelDevice {
         }
     }
 
-    /// The IDs of "Superposition inputs" and "Superposition outputs".
-    pub const fn endpoints(&self) -> Endpoints {
-        self.endpoints
-    }
-
     /// The declared channel counts.
     pub const fn channels(&self) -> TunnelChannels {
         self.channels
     }
 
-    /// Adoption, PTP clock, registration, media statistics and cycles now.
+    /// Adoption, PTP clock, registration and media statistics now.
     pub fn status(&self) -> TunnelStatus {
-        let frames = self.cycles.frames.load(Relaxed);
         TunnelStatus {
             device: lock(&self.device).status(),
-            cycles: self.cycles.count.load(Relaxed),
-            cycle_frames: (frames > 0).then_some(frames),
         }
     }
 

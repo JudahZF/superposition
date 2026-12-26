@@ -168,26 +168,6 @@ impl<'a> MultiChannelDuplexF32<'a> {
         })
     }
 
-    /// Captured samples in frame-major channel order. Empty on an output-only route.
-    pub fn input(&self) -> &[f32] {
-        self.input
-    }
-    /// Playback samples in frame-major channel order.
-    pub fn output_mut(&mut self) -> &mut [f32] {
-        self.output
-    }
-    /// The number of channels in each captured frame.
-    pub const fn input_channels(&self) -> u16 {
-        self.input_channels
-    }
-    /// The number of channels in each playback frame.
-    pub const fn output_channels(&self) -> u16 {
-        self.output_channels
-    }
-    /// The number of frames in this callback.
-    pub const fn frames(&self) -> BlockFrames {
-        self.frames
-    }
     /// Splits the block for renderers that need simultaneous input and output access.
     pub fn into_parts(self) -> (&'a [f32], &'a mut [f32], u16, u16, BlockFrames) {
         (

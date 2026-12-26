@@ -1,14 +1,8 @@
-//! Declares `cfg(audio_backend)` on the platforms that have a live audio backend
-//! and builds the Tauri 3 + CEF application context.
+//! Builds the Tauri 3 + CEF application context.
 
 use std::path::PathBuf;
 
 fn main() {
-    println!("cargo::rustc-check-cfg=cfg(audio_backend)");
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if matches!(target_os.as_str(), "macos" | "linux") {
-        println!("cargo::rustc-cfg=audio_backend");
-    }
     let manifest_dir = PathBuf::from(
         std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set"),
     );

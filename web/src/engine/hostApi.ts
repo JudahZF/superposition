@@ -346,11 +346,6 @@ function tauriInvoke(): TauriInvoke | null {
   return host.__TAURI_INTERNALS__?.invoke ?? null;
 }
 
-/** Whether the page can reach a host: desktop IPC, or a served engine's origin. */
-export function hostAvailable(): boolean {
-  return tauriInvoke() !== null || typeof fetch === "function";
-}
-
 function errorMessage(error: unknown): string {
   if (typeof error === "string") return error;
   if (error instanceof Error) return error.message;

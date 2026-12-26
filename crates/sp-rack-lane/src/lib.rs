@@ -20,7 +20,7 @@ mod lane;
 
 pub use fader::{
     FaderBlock, FaderSettings, JOIN_FADE_FRAMES, LaneFader, LaneFallback, LaneLayout,
-    MAX_DRY_DELAY_FRAMES, MAX_TRANSITION_FRAMES, MIN_TRANSITION_FRAMES, WET_RECOVERY_BLOCKS,
+    MAX_DRY_DELAY_FRAMES, MIN_TRANSITION_FRAMES, WET_RECOVERY_BLOCKS,
 };
 pub use gate::{FallbackReason, GateOutcome, RackGate, RackGateState, WorkerObservation};
 pub use lane::{LaneTelemetry, LiveRequest, RackLane};

@@ -51,11 +51,6 @@ fn required_env(name: &str) -> String {
     reason = "the live endpoint and editor must be stopped and closed before any assertion"
 )]
 fn plugin_editor_remains_open_during_blackhole_audio() {
-    assert_eq!(
-        required_env("SUPERPOSITION_LIVE_EDITOR_CHECK"),
-        "1",
-        "explicit SUPERPOSITION_LIVE_EDITOR_CHECK=1 is required"
-    );
     let session_path = PathBuf::from(required_env("SUPERPOSITION_LIVE_EDITOR_SESSION"));
     let app_support = PathBuf::from(required_env("SUPERPOSITION_LIVE_EDITOR_APP_SUPPORT"));
     let helpers = PathBuf::from(required_env("SUPERPOSITION_HELPERS_DIR"));
@@ -63,7 +58,6 @@ fn plugin_editor_remains_open_during_blackhole_audio() {
         helpers.is_absolute() && helpers.is_dir(),
         "helper directory is invalid"
     );
-    let requested_device = required_env("SUPERPOSITION_LIVE_EDITOR_DEVICE");
     let frames = required_env("SUPERPOSITION_LIVE_EDITOR_FRAMES")
         .parse::<u32>()
         .expect("SUPERPOSITION_LIVE_EDITOR_FRAMES must be an integer");
@@ -129,7 +123,7 @@ fn plugin_editor_remains_open_during_blackhole_audio() {
     }
 
     let devices = enumerate_devices().expect("enumerate CoreAudio devices");
-    let selected = super::select_device(&devices, &requested_device, frames)
+    let selected = super::select_device(&devices, "BlackHole 64ch", frames)
         .expect("select exact-frame duplex device");
     assert_eq!(selected.info.name, "BlackHole 64ch");
     format.channel_count = selected.capabilities.max_output_channels.min(64);
@@ -183,8 +177,7 @@ fn plugin_editor_remains_open_during_blackhole_audio() {
     let _control = prepared.control;
     let _mapping_publisher = prepared.mapping_publisher;
     let _mappings = prepared.mappings;
-    let mut endpoint =
-        PlatformAudioEndpoint::with_renderer(prepared.renderer).allow_device_reconfiguration();
+    let mut endpoint = PlatformAudioEndpoint::with_renderer(prepared.renderer);
 
     let start_result = endpoint.start_route(route);
     let mut run_error = start_result

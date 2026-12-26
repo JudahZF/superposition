@@ -13,10 +13,8 @@ use crate::{LANE_CHANNELS, LANE_SAMPLES, MAX_LANE_FRAMES};
 /// Largest latency the preallocated dry path can match exactly. A lane with a higher latency
 /// plays silence on its dry paths.
 pub const MAX_DRY_DELAY_FRAMES: usize = 65_536;
-/// Minimum click-bounded transition length.
+/// Length of an ordinary dry/wet fade, long enough to avoid a click.
 pub const MIN_TRANSITION_FRAMES: usize = 64;
-/// Maximum click-bounded transition length.
-pub const MAX_TRANSITION_FRAMES: usize = 128;
 /// Fade length when a lane's worker is replaced, both to dry and to the new chain.
 pub const JOIN_FADE_FRAMES: usize = 16;
 /// Number of consecutive valid wet blocks required after a fallback before wet recovery.
@@ -58,8 +56,6 @@ pub struct FaderSettings {
     pub latency_frames: usize,
     /// Whether the lane may play dry audio while wet output warms up.
     pub dry_fallback: bool,
-    /// Length of an ordinary dry/wet fade.
-    pub transition_frames: usize,
 }
 
 /// One block of a lane's signals.
@@ -177,7 +173,7 @@ impl LaneFader {
     pub fn render(&mut self, block: FaderBlock<'_>, settings: &FaderSettings, out: &mut [f32]) {
         self.advance_dry(block.dry, block.frames);
         let target = self.select_source(block, settings);
-        self.begin_source_change(target, settings.transition_frames);
+        self.begin_source_change(target);
         self.capture_wet(settings.endpoint, block.wet, block.frames);
         self.render_frames(block, settings, target, out);
     }
@@ -206,7 +202,7 @@ impl LaneFader {
     }
 
     /// Fades to a new source. A joining worker's chain uses the shorter join fade.
-    fn begin_source_change(&mut self, target: RenderSource, transition_frames: usize) {
+    fn begin_source_change(&mut self, target: RenderSource) {
         if self.rendered == target || self.transition.active() {
             return;
         }
@@ -216,7 +212,7 @@ impl LaneFader {
             frames: if self.joining && target == RenderSource::Wet {
                 JOIN_FADE_FRAMES
             } else {
-                transition_frames
+                MIN_TRANSITION_FRAMES
             },
         };
     }

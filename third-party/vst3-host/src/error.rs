@@ -17,21 +17,9 @@ pub enum Error {
     #[error("Failed to load plugin: {0}")]
     PluginLoadFailed(String),
 
-    /// Plugin crashed during operation
-    #[error("Plugin crashed")]
-    PluginCrashed,
-
-    /// Plugin operation timed out
-    #[error("Plugin operation timed out")]
-    PluginTimeout,
-
     /// Invalid parameter
     #[error("Invalid parameter: {0}")]
     InvalidParameter(String),
-
-    /// Audio backend error
-    #[error("Audio backend error: {0}")]
-    AudioBackendError(String),
 
     /// MIDI error
     #[error("MIDI error: {0}")]
@@ -40,14 +28,6 @@ pub enum Error {
     /// COM/VST3 interface error
     #[error("VST3 interface error: {0}")]
     InterfaceError(String),
-
-    /// Process isolation error
-    #[error("Process isolation error: {0}")]
-    ProcessError(String),
-
-    /// IO error
-    #[error(transparent)]
-    IoError(#[from] std::io::Error),
 
     /// The plugin's `process()` returned a failure code. Carries the raw tresult rather than a
     /// formatted `String` so returning it from the audio callback allocates nothing.

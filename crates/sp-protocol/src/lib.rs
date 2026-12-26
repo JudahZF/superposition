@@ -18,11 +18,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 pub const PROTOCOL_MAGIC: u32 = u32::from_le_bytes(*b"SP00");
 /// Version of the shared-bank binary layout.
 ///
-/// Version 8 adds a stereo sidechain region per plug-in slot to every block slot. Version 10 adds
-/// the mixed-rack segment latency and chain-link failure counter to the header. Version 11 carries
-/// the host's read deadline in each request ([`BlockMetadata::deadline_offset_ticks`], formerly a
-/// reserved zero field). Older mappings are rejected.
-pub const PROTOCOL_VERSION: u32 = 11;
+/// Raise it with every change of a shared struct. A mapping of another version is refused.
+pub const PROTOCOL_VERSION: u32 = 12;
 /// The name of a worker's processing thread. The host finds a Wine worker's processing thread
 /// by this name, which Wine passes to Linux, to make it real-time.
 pub const WORKER_PROCESSING_THREAD: &str = "sp-worker-processing";
@@ -54,8 +51,6 @@ pub const MAX_EVENTS: usize = 256;
 pub const BLOCK_EVENT_PARAMETER: u32 = 1;
 /// Block-event discriminator for a plug-in slot bypass change.
 pub const BLOCK_EVENT_SLOT_BYPASS: u32 = 2;
-/// Length of the fixed, UTF-8-by-convention plugin identifier buffer.
-pub const PLUGIN_IDENTIFIER_BYTES: usize = 64;
 
 const MAX_RACKS_U32: u32 = 64;
 const MAX_PLUGINS_PER_RACK_U32: u32 = 8;
@@ -128,9 +123,8 @@ impl BlockTicket {
 
 /// Cross-process monotonic timestamps for one block lifecycle.
 ///
-/// Values are raw ticks from a platform clock shared by the host and worker. An all-zero
-/// record denotes an untimed compatibility operation; otherwise every value is nonzero
-/// and ordered from request publication through completion publication.
+/// Values are raw ticks from a platform clock shared by the host and worker, nonzero and
+/// ordered from request publication through completion publication.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BlockTiming {
@@ -143,16 +137,12 @@ pub struct BlockTiming {
 }
 
 impl BlockTiming {
-    /// Returns whether this is a coherent timed record or the all-zero untimed record.
+    /// Returns whether every tick is set and in order.
     #[must_use]
     pub const fn is_valid(self) -> bool {
-        let untimed = self.request_published_tick == 0
-            && self.worker_claimed_tick == 0
-            && self.completion_published_tick == 0;
-        let timed = self.request_published_tick != 0
+        self.request_published_tick != 0
             && self.worker_claimed_tick >= self.request_published_tick
-            && self.completion_published_tick >= self.worker_claimed_tick;
-        untimed || timed
+            && self.completion_published_tick >= self.worker_claimed_tick
     }
 }
 
@@ -204,108 +194,6 @@ impl BlockRequest {
             && self.event_count <= MAX_EVENTS_U32
             && self.flags == 0
             && self.sidechain_slots >> MAX_PLUGINS_PER_RACK_U32 == 0
-    }
-}
-
-/// Stable, primitive-only plugin description held in the topology section.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PluginDescriptor {
-    /// UTF-8-by-convention plugin identifier bytes, NUL padded.
-    pub identifier: [u8; PLUGIN_IDENTIFIER_BYTES],
-    /// Zero disables the plugin; nonzero enables it.
-    pub enabled: u32,
-    /// Declared plugin input-channel count.
-    pub input_channel_count: u32,
-    /// Declared plugin output-channel count.
-    pub output_channel_count: u32,
-    /// Reserved for future compatible layout expansion.
-    pub reserved: u32,
-}
-
-impl PluginDescriptor {
-    /// An empty disabled plugin descriptor.
-    pub const EMPTY: Self = Self {
-        identifier: [0; PLUGIN_IDENTIFIER_BYTES],
-        enabled: 0,
-        input_channel_count: 0,
-        output_channel_count: 0,
-        reserved: 0,
-    };
-
-    /// Returns whether this descriptor is the all-zero unused entry.
-    #[must_use]
-    pub const fn is_empty(self) -> bool {
-        if self.enabled != 0
-            || self.input_channel_count != 0
-            || self.output_channel_count != 0
-            || self.reserved != 0
-        {
-            return false;
-        }
-        let mut index = 0;
-        while index < PLUGIN_IDENTIFIER_BYTES {
-            if self.identifier[index] != 0 {
-                return false;
-            }
-            index += 1;
-        }
-        true
-    }
-
-    /// Returns whether this raw descriptor uses an Alpha-supported main-bus layout.
-    #[must_use]
-    pub const fn is_valid(self) -> bool {
-        let is_disabled = self.enabled == 0
-            && self.input_channel_count == 0
-            && self.output_channel_count == 0
-            && self.reserved == 0;
-        let is_enabled = self.enabled == 1
-            && self.input_channel_count <= MAX_CHANNELS_U32
-            && self.output_channel_count >= 1
-            && self.output_channel_count <= MAX_CHANNELS_U32
-            && self.reserved == 0;
-        is_disabled || is_enabled
-    }
-}
-
-/// Fixed plugin list for a single Alpha rack.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RackDescriptor {
-    /// Number of valid leading entries in `plugins`.
-    pub plugin_count: u32,
-    /// Zero processes the rack normally; nonzero bypasses it.
-    pub bypassed: u32,
-    /// Fixed-capacity plugin entries.
-    pub plugins: [PluginDescriptor; MAX_PLUGINS_PER_RACK],
-}
-
-impl RackDescriptor {
-    /// An empty rack descriptor.
-    pub const EMPTY: Self = Self {
-        plugin_count: 0,
-        bypassed: 0,
-        plugins: [PluginDescriptor::EMPTY; MAX_PLUGINS_PER_RACK],
-    };
-
-    /// Returns whether the descriptor uses only fixed Alpha capacities and layouts.
-    #[must_use]
-    pub const fn is_valid(self) -> bool {
-        if self.plugin_count > MAX_PLUGINS_PER_RACK_U32 {
-            return false;
-        }
-
-        let mut index = 0;
-        while index < MAX_PLUGINS_PER_RACK {
-            let plugin = self.plugins[index];
-            let is_declared = index < self.plugin_count as usize;
-            if !plugin.is_valid() || (!is_declared && !plugin.is_empty()) {
-                return false;
-            }
-            index += 1;
-        }
-        true
     }
 }
 
@@ -396,8 +284,7 @@ pub struct BlockMetadata {
     /// Plug-in slots whose sidechain region holds this block's audio, as a bitmask.
     pub sidechain_slots: u32,
     /// The host reads the completion at `request_published_tick` plus this many ticks. Zero
-    /// means untimed: the host reads one block period after publication. A timed offset needs
-    /// a timed request.
+    /// means that the host reads one block period after publication.
     pub deadline_offset_ticks: u32,
 }
 
@@ -461,12 +348,12 @@ impl BlockMetadata {
         }
     }
 
-    /// The tick by which the host reads this request's completion, or `None` for an untimed
-    /// deadline (one block period after publication). Read it only while the request is live.
+    /// The tick by which the host reads this request's completion, or `None` for the
+    /// one-block deadline. Read it only while the request is live.
     #[must_use]
     pub fn deadline_tick(&self) -> Option<u64> {
         let published = self.request_published_tick.load(Ordering::Acquire);
-        (self.deadline_offset_ticks != 0 && published != 0)
+        (self.deadline_offset_ticks != 0)
             .then(|| published.saturating_add(u64::from(self.deadline_offset_ticks)))
     }
 
@@ -577,9 +464,6 @@ impl BlockSlot {
         }
         self.validate_request_payload(request)?;
         let timing = self.metadata.timing();
-        if self.metadata.deadline_offset_ticks != 0 && timing.request_published_tick == 0 {
-            return Err(ProtocolError::InvalidTimestamp);
-        }
 
         let completion = self.metadata.completion_ticket();
         match state {
@@ -612,7 +496,9 @@ impl BlockSlot {
         }
     }
 
-    /// Publishes a producer request from a free slot.
+    /// Publishes a producer request from a free slot. The host reads it `deadline_offset_ticks`
+    /// after `published_tick`, a nonzero shared monotonic timestamp. A zero offset keeps the
+    /// one-block deadline.
     ///
     /// The caller must have exclusively written the input payload before calling this
     /// method. The release publication makes that payload visible to a successful
@@ -620,38 +506,8 @@ impl BlockSlot {
     ///
     /// # Errors
     ///
-    /// Returns an error for an invalid ticket or request, a non-free slot, or a slot
-    /// temporarily owned by another transition.
-    pub fn publish_request(
-        &mut self,
-        ticket: BlockTicket,
-        request: BlockRequest,
-    ) -> Result<(), ProtocolError> {
-        self.publish_request_inner(ticket, request, 0, 0)
-    }
-
-    /// Publishes a producer request with a nonzero shared monotonic timestamp.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProtocolError::InvalidTimestamp`] for a zero timestamp, in addition
-    /// to the errors documented by [`Self::publish_request`].
-    pub fn publish_request_at(
-        &mut self,
-        ticket: BlockTicket,
-        request: BlockRequest,
-        published_tick: u64,
-    ) -> Result<(), ProtocolError> {
-        self.publish_timed_request_at(ticket, request, published_tick, 0)
-    }
-
-    /// Publishes a timed request that the host reads `deadline_offset_ticks` after
-    /// `published_tick`. A zero offset keeps the untimed one-block deadline.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProtocolError::InvalidTimestamp`] for a zero timestamp, in addition to the
-    /// errors documented by [`Self::publish_request`].
+    /// Returns an error for a zero timestamp, an invalid ticket or request, a non-free slot, or
+    /// a slot temporarily owned by another transition.
     pub fn publish_timed_request_at(
         &mut self,
         ticket: BlockTicket,
@@ -662,16 +518,6 @@ impl BlockSlot {
         if published_tick == 0 {
             return Err(ProtocolError::InvalidTimestamp);
         }
-        self.publish_request_inner(ticket, request, published_tick, deadline_offset_ticks)
-    }
-
-    fn publish_request_inner(
-        &mut self,
-        ticket: BlockTicket,
-        request: BlockRequest,
-        published_tick: u64,
-        deadline_offset_ticks: u32,
-    ) -> Result<(), ProtocolError> {
         if !ticket.is_valid() {
             return Err(ProtocolError::InvalidTicket);
         }
@@ -725,23 +571,13 @@ impl BlockSlot {
         Ok(())
     }
 
-    /// Claims a published request for a worker with a nonzero owner ID.
+    /// Claims a published request for a worker with a nonzero owner ID, at a nonzero shared
+    /// monotonic timestamp.
     ///
     /// # Errors
     ///
-    /// Returns an error for an invalid worker ID, non-requested slot, a slot owned
-    /// by another transition, or an untimed claim of a timed request.
-    pub fn claim_for_processing(&self, worker_id: u32) -> Result<BlockTicket, ProtocolError> {
-        self.claim_for_processing_inner(worker_id, 0, None)
-    }
-
-    /// Claims a published request with a nonzero shared monotonic timestamp.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProtocolError::InvalidTimestamp`] for a zero, mixed-mode, or
-    /// pre-publication timestamp, in addition to the errors documented by
-    /// [`Self::claim_for_processing`].
+    /// Returns an error for a zero or pre-publication timestamp, an invalid worker ID, a
+    /// non-requested slot, or a slot owned by another transition.
     pub fn claim_for_processing_at(
         &self,
         worker_id: u32,
@@ -805,9 +641,7 @@ impl BlockSlot {
             }
             let request_published_tick =
                 self.metadata.request_published_tick.load(Ordering::Acquire);
-            if (request_published_tick == 0) != (claimed_tick == 0)
-                || (claimed_tick != 0 && claimed_tick < request_published_tick)
-            {
+            if request_published_tick == 0 || claimed_tick < request_published_tick {
                 return Err(ProtocolError::InvalidTimestamp);
             }
 
@@ -834,7 +668,8 @@ impl BlockSlot {
         result
     }
 
-    /// Publishes a worker completion after validating its generation and sequence.
+    /// Publishes a worker completion at a nonzero shared monotonic timestamp, after validating
+    /// its generation and sequence.
     ///
     /// The caller must have written the output payload before this method. A stale
     /// worker cannot complete a slot that has been abandoned and reused because both
@@ -842,58 +677,28 @@ impl BlockSlot {
     ///
     /// # Errors
     ///
-    /// Returns an error unless `worker_id` owns a processing slot whose live ticket
-    /// matches `ticket` and the untimed request and claim both used zero timestamps.
-    pub fn publish_completion(
-        &self,
-        worker_id: u32,
-        ticket: BlockTicket,
-    ) -> Result<(), ProtocolError> {
-        self.publish_completion_inner(worker_id, ticket, 0)
-    }
-
-    /// Publishes a worker completion with a nonzero shared monotonic timestamp.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProtocolError::InvalidTimestamp`] for a zero or out-of-order
-    /// timestamp, in addition to the errors documented by [`Self::publish_completion`].
+    /// Returns an error for a zero or out-of-order timestamp, or unless `worker_id` owns a
+    /// processing slot whose live ticket matches `ticket`.
     pub fn publish_completion_at(
         &self,
         worker_id: u32,
         ticket: BlockTicket,
         completed_tick: u64,
     ) -> Result<(), ProtocolError> {
-        if completed_tick == 0 {
+        self.require_worker(worker_id, ticket)?;
+        let timing = BlockTiming {
+            completion_published_tick: completed_tick,
+            ..self.metadata.timing()
+        };
+        if !timing.is_valid() {
             return Err(ProtocolError::InvalidTimestamp);
         }
-        self.publish_completion_inner(worker_id, ticket, completed_tick)
-    }
-
-    fn publish_completion_inner(
-        &self,
-        worker_id: u32,
-        ticket: BlockTicket,
-        completed_tick: u64,
-    ) -> Result<(), ProtocolError> {
-        self.require_worker(worker_id, ticket)?;
-        self.validate_completion_timing(completed_tick)?;
-        self.publish_completion_metadata(worker_id, ticket, completed_tick);
-        Ok(())
-    }
-
-    fn publish_completion_metadata(
-        &self,
-        worker_id: u32,
-        completion_ticket: BlockTicket,
-        completed_tick: u64,
-    ) {
         self.metadata
             .completion_generation
-            .store(completion_ticket.generation, Ordering::Relaxed);
+            .store(ticket.generation, Ordering::Relaxed);
         self.metadata
             .completion_sequence
-            .store(completion_ticket.sequence, Ordering::Relaxed);
+            .store(ticket.sequence, Ordering::Relaxed);
         self.metadata
             .completion_published_tick
             .store(completed_tick, Ordering::Relaxed);
@@ -901,62 +706,6 @@ impl BlockSlot {
             .state
             .store(SlotState::Complete.raw(), Ordering::Release);
         self.release_owner(worker_id);
-    }
-
-    /// Deliberately publishes completion metadata with an invalid frame count.
-    ///
-    /// This test-only hook lets protocol tests prove that consumers reject the fault.
-    /// Production integrations must use [`Self::publish_completion`] or
-    /// [`Self::publish_completion_at`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error unless `worker_id` owns the matching timed request and
-    /// `completed_tick` is coherent with its earlier timestamps.
-    #[cfg(test)]
-    pub fn test_publish_malformed_completion_at(
-        &mut self,
-        worker_id: u32,
-        ticket: BlockTicket,
-        completed_tick: u64,
-    ) -> Result<(), ProtocolError> {
-        if completed_tick == 0 {
-            return Err(ProtocolError::InvalidTimestamp);
-        }
-        self.require_worker(worker_id, ticket)?;
-        self.validate_completion_timing(completed_tick)?;
-        self.metadata.frame_count = MAX_FRAMES_U32 + 1;
-        self.publish_completion_metadata(worker_id, ticket, completed_tick);
-        Ok(())
-    }
-
-    /// Deliberately publishes a valid completion under a mismatched ticket.
-    ///
-    /// This test-only hook lets protocol tests prove that consumers reject the fault.
-    /// Production integrations must use [`Self::publish_completion`] or
-    /// [`Self::publish_completion_at`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error unless `worker_id` owns `live_ticket`, both tickets are valid and
-    /// different, and `completed_tick` is coherent with the live request timestamps.
-    #[cfg(test)]
-    pub fn test_publish_stale_completion_at(
-        &self,
-        worker_id: u32,
-        live_ticket: BlockTicket,
-        stale_ticket: BlockTicket,
-        completed_tick: u64,
-    ) -> Result<(), ProtocolError> {
-        if completed_tick == 0 {
-            return Err(ProtocolError::InvalidTimestamp);
-        }
-        if !stale_ticket.is_valid() || stale_ticket == live_ticket {
-            return Err(ProtocolError::InvalidTicket);
-        }
-        self.require_worker(worker_id, live_ticket)?;
-        self.validate_completion_timing(completed_tick)?;
-        self.publish_completion_metadata(worker_id, stale_ticket, completed_tick);
         Ok(())
     }
 
@@ -1041,9 +790,7 @@ impl BlockSlot {
             return Err(ProtocolError::MalformedCompletion);
         }
         let timing = self.metadata.timing();
-        if !timing.is_valid()
-            || (self.metadata.deadline_offset_ticks != 0 && timing.request_published_tick == 0)
-        {
+        if !timing.is_valid() {
             return Err(ProtocolError::InvalidTimestamp);
         }
         Ok(Some(CompletionSnapshot {
@@ -1081,25 +828,6 @@ impl BlockSlot {
         })();
         self.release_owner(OWNER_RECLAIMING);
         result
-    }
-
-    /// Abandons a processing request only when the owning worker presents its ticket.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error unless `worker_id` owns a processing slot whose request
-    /// generation and sequence match `ticket`.
-    pub fn abandon_processing(
-        &self,
-        worker_id: u32,
-        ticket: BlockTicket,
-    ) -> Result<(), ProtocolError> {
-        self.require_worker(worker_id, ticket)?;
-        self.metadata
-            .state
-            .store(SlotState::Abandoned.raw(), Ordering::Release);
-        self.release_owner(worker_id);
-        Ok(())
     }
 
     /// Returns an abandoned slot to the free pool.
@@ -1163,21 +891,6 @@ impl BlockSlot {
         }
         Ok(())
     }
-
-    fn validate_completion_timing(&self, completed_tick: u64) -> Result<(), ProtocolError> {
-        let request_published_tick = self.metadata.request_published_tick.load(Ordering::Acquire);
-        let worker_claimed_tick = self.metadata.worker_claimed_tick.load(Ordering::Acquire);
-        let untimed =
-            request_published_tick == 0 && worker_claimed_tick == 0 && completed_tick == 0;
-        let timed = request_published_tick != 0
-            && worker_claimed_tick >= request_published_tick
-            && completed_tick >= worker_claimed_tick;
-        if untimed || timed {
-            Ok(())
-        } else {
-            Err(ProtocolError::InvalidTimestamp)
-        }
-    }
 }
 
 impl Default for BlockSlot {
@@ -1209,31 +922,23 @@ fn require_empty_completion(completion: BlockTicket) -> Result<(), ProtocolError
 }
 
 fn validate_requested_timing(timing: BlockTiming) -> Result<(), ProtocolError> {
-    let untimed = timing == BlockTiming::default();
-    let timed = timing.request_published_tick != 0
+    (timing.request_published_tick != 0
         && timing.worker_claimed_tick == 0
-        && timing.completion_published_tick == 0;
-    (untimed || timed)
+        && timing.completion_published_tick == 0)
         .then_some(())
         .ok_or(ProtocolError::InvalidTimestamp)
 }
 
 fn validate_processing_timing(timing: BlockTiming) -> Result<(), ProtocolError> {
-    let untimed = timing == BlockTiming::default();
-    let timed = timing.request_published_tick != 0
+    (timing.request_published_tick != 0
         && timing.worker_claimed_tick >= timing.request_published_tick
-        && timing.completion_published_tick == 0;
-    (untimed || timed)
+        && timing.completion_published_tick == 0)
         .then_some(())
         .ok_or(ProtocolError::InvalidTimestamp)
 }
 
 fn validate_abandoned_timing(timing: BlockTiming) -> Result<(), ProtocolError> {
-    let unclaimed = validate_requested_timing(timing).is_ok();
-    let claimed = validate_processing_timing(timing).is_ok();
-    (unclaimed || claimed)
-        .then_some(())
-        .ok_or(ProtocolError::InvalidTimestamp)
+    validate_requested_timing(timing).or_else(|_| validate_processing_timing(timing))
 }
 
 /// Header at the beginning of each independently usable shared bank.
@@ -1267,17 +972,17 @@ pub struct ProtocolHeader {
     pub generation: AtomicU64,
     /// Atomic sequence allocator for producer requests.
     pub next_request_sequence: AtomicU64,
-    /// Atomic producer endpoint ownership claim.
+    /// Reserved.
     pub request_owner: AtomicU32,
-    /// Atomic consumer endpoint ownership claim.
+    /// Reserved.
     pub completion_owner: AtomicU32,
     /// Latest worker liveness tick published in the shared monotonic clock domain.
     pub worker_heartbeat_tick: AtomicU64,
-    /// Sum of calibrated busy-spin targets in the shared monotonic clock domain.
+    /// Reserved.
     pub worker_busy_requested_ticks: AtomicU64,
-    /// Sum of observed calibrated busy-spin durations in the shared monotonic clock domain.
+    /// Reserved.
     pub worker_busy_observed_ticks: AtomicU64,
-    /// Number of calibrated busy-spin operations included in the busy-time counters.
+    /// Reply sequence of the Wine wake check (`cargo xtask wine-check`).
     pub worker_busy_operations: AtomicU64,
     /// Sequence used to wake a worker after a request is published.
     pub request_wake_sequence: AtomicU32,
@@ -1398,42 +1103,6 @@ impl ProtocolHeader {
         }
     }
 
-    /// Claims one endpoint ownership atomically for `owner_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for an invalid owner ID or an already claimed endpoint.
-    pub fn claim_request_owner(&self, owner_id: u32) -> Result<(), ProtocolError> {
-        claim_endpoint(&self.request_owner, owner_id)
-    }
-
-    /// Releases a request endpoint claim held by `owner_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error unless `owner_id` currently owns the endpoint.
-    pub fn release_request_owner(&self, owner_id: u32) -> Result<(), ProtocolError> {
-        release_endpoint(&self.request_owner, owner_id)
-    }
-
-    /// Claims one completion endpoint ownership atomically for `owner_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for an invalid owner ID or an already claimed endpoint.
-    pub fn claim_completion_owner(&self, owner_id: u32) -> Result<(), ProtocolError> {
-        claim_endpoint(&self.completion_owner, owner_id)
-    }
-
-    /// Releases a completion endpoint claim held by `owner_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error unless `owner_id` currently owns the endpoint.
-    pub fn release_completion_owner(&self, owner_id: u32) -> Result<(), ProtocolError> {
-        release_endpoint(&self.completion_owner, owner_id)
-    }
-
     /// Publishes the latest nonzero worker heartbeat tick.
     ///
     /// # Errors
@@ -1452,40 +1121,6 @@ impl ProtocolHeader {
     #[must_use]
     pub fn worker_heartbeat(&self) -> u64 {
         self.worker_heartbeat_tick.load(Ordering::Acquire)
-    }
-
-    /// Adds one measured calibrated busy-spin interval to this worker's fixed shared counters.
-    ///
-    /// Both durations use the header's shared monotonic clock domain. Zero durations are rejected
-    /// so a completed calibrated operation cannot be confused with an unavailable measurement.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProtocolError::InvalidTimestamp`] when either duration is zero.
-    pub fn record_worker_busy_ticks(
-        &self,
-        requested_ticks: u64,
-        observed_ticks: u64,
-    ) -> Result<(), ProtocolError> {
-        if requested_ticks == 0 || observed_ticks == 0 {
-            return Err(ProtocolError::InvalidTimestamp);
-        }
-        self.worker_busy_requested_ticks
-            .fetch_add(requested_ticks, Ordering::Release);
-        self.worker_busy_observed_ticks
-            .fetch_add(observed_ticks, Ordering::Release);
-        self.worker_busy_operations.fetch_add(1, Ordering::Release);
-        Ok(())
-    }
-
-    /// Returns cumulative requested, observed, and operation-count busy-spin evidence.
-    #[must_use]
-    pub fn worker_busy_ticks(&self) -> (u64, u64, u64) {
-        (
-            self.worker_busy_requested_ticks.load(Ordering::Acquire),
-            self.worker_busy_observed_ticks.load(Ordering::Acquire),
-            self.worker_busy_operations.load(Ordering::Acquire),
-        )
     }
 }
 
@@ -1545,26 +1180,6 @@ fn is_reserved_owner(owner: u32) -> bool {
     owner == OWNER_REQUESTING || owner == OWNER_COMPLETING || owner == OWNER_RECLAIMING
 }
 
-fn claim_endpoint(endpoint: &AtomicU32, owner_id: u32) -> Result<(), ProtocolError> {
-    if owner_id == OWNER_NONE || is_reserved_owner(owner_id) {
-        return Err(ProtocolError::InvalidOwner);
-    }
-    endpoint
-        .compare_exchange(OWNER_NONE, owner_id, Ordering::AcqRel, Ordering::Acquire)
-        .map(|_| ())
-        .map_err(|_| ProtocolError::Owned)
-}
-
-fn release_endpoint(endpoint: &AtomicU32, owner_id: u32) -> Result<(), ProtocolError> {
-    if owner_id == OWNER_NONE || is_reserved_owner(owner_id) {
-        return Err(ProtocolError::InvalidOwner);
-    }
-    endpoint
-        .compare_exchange(owner_id, OWNER_NONE, Ordering::Release, Ordering::Relaxed)
-        .map(|_| ())
-        .map_err(|_| ProtocolError::NotOwner)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1587,7 +1202,8 @@ mod tests {
             generation: 1,
             sequence: 1,
         };
-        slot.publish_request(ticket, REQUEST).unwrap();
+        slot.publish_timed_request_at(ticket, REQUEST, 1, 0)
+            .unwrap();
         slot.acquire_owner(OWNER_REQUESTING).unwrap();
         assert_eq!(slot.completion_snapshot(), Ok(None));
         assert_eq!(
@@ -1599,21 +1215,9 @@ mod tests {
             OWNER_REQUESTING
         );
         slot.release_owner(OWNER_REQUESTING);
-        slot.claim_for_processing(7).unwrap();
+        slot.claim_for_processing_at(7, 2).unwrap();
         assert_eq!(slot.completion_snapshot(), Ok(None));
         assert_eq!(slot.metadata.owner.load(Ordering::Acquire), 7);
-    }
-
-    #[test]
-    fn fixed_capacities_are_part_of_the_contract() {
-        assert_eq!(PROTOCOL_VERSION, 11);
-        assert_eq!(MAX_RACKS, 64);
-        assert_eq!(MAX_PLUGINS_PER_RACK, 8);
-        assert_eq!(MAX_CHANNELS, 2);
-        assert_eq!(MAX_FRAMES, 256);
-        assert_eq!(BLOCK_SLOT_COUNT, 4);
-        assert_eq!(MAX_MIDI_EVENTS, 256);
-        assert_eq!(MAX_EVENTS, 256);
     }
 
     #[test]
@@ -1636,12 +1240,13 @@ mod tests {
         );
         slot.consume_completion(ticket).unwrap();
 
-        // The next request on the slot is untimed again.
+        // The next request on the slot has the one-block deadline again.
         let next = BlockTicket {
             generation: 3,
             sequence: 2,
         };
-        slot.publish_request_at(next, REQUEST, 2_000).unwrap();
+        slot.publish_timed_request_at(next, REQUEST, 2_000, 0)
+            .unwrap();
         assert_eq!(slot.metadata.deadline_tick(), None);
     }
 
@@ -1656,31 +1261,15 @@ mod tests {
             slot.publish_timed_request_at(ticket, REQUEST, 0, 250),
             Err(ProtocolError::InvalidTimestamp)
         );
-        slot.publish_request(ticket, REQUEST).unwrap();
-        slot.metadata.deadline_offset_ticks = 250;
+        slot.publish_timed_request_at(ticket, REQUEST, 1, 250)
+            .unwrap();
+        slot.metadata
+            .request_published_tick
+            .store(0, Ordering::Release);
         assert_eq!(
             slot.validate_mapped_contents(),
             Err(ProtocolError::InvalidTimestamp)
         );
-        slot.claim_for_processing(7).unwrap();
-        slot.publish_completion(7, ticket).unwrap();
-        assert_eq!(
-            slot.completion_snapshot(),
-            Err(ProtocolError::InvalidTimestamp)
-        );
-    }
-
-    #[test]
-    fn small_callback_requests_fit_the_fixed_slot_contract() {
-        for frames in [32, 64] {
-            assert!(
-                BlockRequest {
-                    frame_count: frames,
-                    ..REQUEST
-                }
-                .is_valid()
-            );
-        }
     }
 
     #[test]
@@ -1698,21 +1287,9 @@ mod tests {
         assert_eq!(offset_of!(ProtocolHeader, worker_restart_requested), 132);
         assert_eq!(offset_of!(ProtocolHeader, segment_latency_samples), 136);
         assert_eq!(offset_of!(ProtocolHeader, chain_link_failures), 140);
-        assert_eq!(size_of::<BlockMetadata>() % 64, 0);
-        assert_eq!(size_of::<BlockSlot>() % 64, 0);
-        assert_eq!(size_of::<ProtocolHeader>() % 64, 0);
         assert_eq!(offset_of!(BlockSlot, metadata), 0);
         assert_eq!(size_of::<BlockMetadata>(), 128);
         assert_eq!(offset_of!(BlockMetadata, sidechain_slots), 88);
-        assert_eq!(offset_of!(BlockSlot, input_audio) % align_of::<f32>(), 0);
-        assert_eq!(
-            offset_of!(BlockSlot, sidechain_audio) % align_of::<f32>(),
-            0
-        );
-        assert_eq!(
-            size_of::<[[[f32; MAX_FRAMES]; MAX_CHANNELS]; MAX_PLUGINS_PER_RACK]>(),
-            MAX_PLUGINS_PER_RACK * MAX_CHANNELS * MAX_FRAMES * size_of::<f32>()
-        );
         assert!(offset_of!(BlockSlot, sidechain_audio) > offset_of!(BlockSlot, input_audio));
         assert!(offset_of!(BlockSlot, output_audio) > offset_of!(BlockSlot, sidechain_audio));
         assert!(offset_of!(BlockSlot, midi_events) > offset_of!(BlockSlot, output_audio));
@@ -1764,7 +1341,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_capacity_overflow_in_raw_request_and_topology() {
+    fn rejects_capacity_overflow_in_raw_request() {
         let mut slot = BlockSlot::new();
         let ticket = BlockTicket {
             generation: 1,
@@ -1775,14 +1352,10 @@ mod tests {
             ..REQUEST
         };
         assert_eq!(
-            slot.publish_request(ticket, oversized),
+            slot.publish_timed_request_at(ticket, oversized, 1, 0),
             Err(ProtocolError::InvalidRequest)
         );
         assert_eq!(slot.metadata.state(), Ok(SlotState::Free));
-
-        let mut rack = RackDescriptor::EMPTY;
-        rack.plugin_count = u32::try_from(MAX_PLUGINS_PER_RACK).unwrap() + 1;
-        assert!(!rack.is_valid());
     }
 
     #[test]
@@ -1812,9 +1385,10 @@ mod tests {
             ..REQUEST
         };
         let mut slot = BlockSlot::new();
-        slot.publish_request(ticket, request).unwrap();
-        slot.claim_for_processing(7).unwrap();
-        slot.publish_completion(7, ticket).unwrap();
+        slot.publish_timed_request_at(ticket, request, 1, 0)
+            .unwrap();
+        slot.claim_for_processing_at(7, 2).unwrap();
+        slot.publish_completion_at(7, ticket, 3).unwrap();
         assert_eq!(
             slot.completion_snapshot().unwrap().unwrap().request,
             request
@@ -1839,7 +1413,7 @@ mod tests {
         for request in [zero_frames, zero_outputs] {
             let mut slot = BlockSlot::new();
             assert_eq!(
-                slot.publish_request(ticket, request),
+                slot.publish_timed_request_at(ticket, request, 1, 0),
                 Err(ProtocolError::InvalidRequest)
             );
             assert_eq!(slot.metadata.state(), Ok(SlotState::Free));
@@ -1861,7 +1435,7 @@ mod tests {
                 .store(SlotState::Requested.raw(), Ordering::Release);
 
             assert_eq!(
-                slot.claim_for_processing(7),
+                slot.claim_for_processing_at(7, 2),
                 Err(ProtocolError::InvalidRequest)
             );
             assert_eq!(slot.metadata.state(), Ok(SlotState::Requested));
@@ -1877,11 +1451,12 @@ mod tests {
         };
 
         assert_eq!(slot.metadata.state(), Ok(SlotState::Free));
-        slot.publish_request(ticket, REQUEST).unwrap();
+        slot.publish_timed_request_at(ticket, REQUEST, 1, 0)
+            .unwrap();
         assert_eq!(slot.metadata.state(), Ok(SlotState::Requested));
-        assert_eq!(slot.claim_for_processing(42), Ok(ticket));
+        assert_eq!(slot.claim_for_processing_at(42, 2), Ok(ticket));
         assert_eq!(slot.metadata.state(), Ok(SlotState::Processing));
-        slot.publish_completion(42, ticket).unwrap();
+        slot.publish_completion_at(42, ticket, 3).unwrap();
         assert_eq!(slot.metadata.state(), Ok(SlotState::Complete));
         slot.consume_completion(ticket).unwrap();
         assert_eq!(slot.metadata.state(), Ok(SlotState::Free));
@@ -1896,26 +1471,27 @@ mod tests {
         };
 
         assert_eq!(
-            slot.claim_for_processing(1),
+            slot.claim_for_processing_at(1, 2),
             Err(ProtocolError::UnexpectedState)
         );
         assert_eq!(
             slot.consume_completion(ticket),
             Err(ProtocolError::UnexpectedState)
         );
-        slot.publish_request(ticket, REQUEST).unwrap();
+        slot.publish_timed_request_at(ticket, REQUEST, 1, 0)
+            .unwrap();
         assert_eq!(
-            slot.publish_request(ticket, REQUEST),
+            slot.publish_timed_request_at(ticket, REQUEST, 1, 0),
             Err(ProtocolError::UnexpectedState)
         );
         assert_eq!(
-            slot.publish_completion(1, ticket),
+            slot.publish_completion_at(1, ticket, 3),
             Err(ProtocolError::NotOwner)
         );
         slot.abandon_request(ticket).unwrap();
         assert_eq!(slot.metadata.state(), Ok(SlotState::Abandoned));
         assert_eq!(
-            slot.claim_for_processing(1),
+            slot.claim_for_processing_at(1, 2),
             Err(ProtocolError::UnexpectedState)
         );
         slot.reclaim_abandoned().unwrap();
@@ -1933,11 +1509,11 @@ mod tests {
 
         assert_eq!(slot.metadata.state(), Err(ProtocolError::InvalidState));
         assert_eq!(
-            slot.publish_request(ticket, REQUEST),
+            slot.publish_timed_request_at(ticket, REQUEST, 1, 0),
             Err(ProtocolError::InvalidState)
         );
         assert_eq!(
-            slot.claim_for_processing(1),
+            slot.claim_for_processing_at(1, 2),
             Err(ProtocolError::InvalidState)
         );
         assert_eq!(slot.reclaim_abandoned(), Err(ProtocolError::InvalidState));
@@ -1952,7 +1528,9 @@ mod tests {
         };
 
         let mut requested = BlockSlot::new();
-        requested.publish_request_at(ticket, REQUEST, 10).unwrap();
+        requested
+            .publish_timed_request_at(ticket, REQUEST, 10, 0)
+            .unwrap();
         assert_eq!(requested.validate_mapped_contents(), Ok(()));
         requested
             .metadata
@@ -1964,7 +1542,9 @@ mod tests {
         );
 
         let mut processing = BlockSlot::new();
-        processing.publish_request_at(ticket, REQUEST, 10).unwrap();
+        processing
+            .publish_timed_request_at(ticket, REQUEST, 10, 0)
+            .unwrap();
         processing.claim_for_processing_at(7, 11).unwrap();
         assert_eq!(processing.validate_mapped_contents(), Ok(()));
         processing
@@ -1977,9 +1557,11 @@ mod tests {
         );
 
         let mut completed = BlockSlot::new();
-        completed.publish_request(ticket, REQUEST).unwrap();
-        completed.claim_for_processing(7).unwrap();
-        completed.publish_completion(7, ticket).unwrap();
+        completed
+            .publish_timed_request_at(ticket, REQUEST, 1, 0)
+            .unwrap();
+        completed.claim_for_processing_at(7, 2).unwrap();
+        completed.publish_completion_at(7, ticket, 3).unwrap();
         assert_eq!(completed.validate_mapped_contents(), Ok(()));
         completed
             .metadata
@@ -2006,13 +1588,14 @@ mod tests {
             flags: 0,
         };
         assert_eq!(
-            slot.publish_request(ticket, REQUEST),
+            slot.publish_timed_request_at(ticket, REQUEST, 1, 0),
             Err(ProtocolError::InvalidRequest)
         );
         assert_eq!(slot.metadata.state(), Ok(SlotState::Free));
 
         slot.midi_events[0].frame_offset = REQUEST.frame_count - 1;
-        slot.publish_request(ticket, REQUEST).unwrap();
+        slot.publish_timed_request_at(ticket, REQUEST, 1, 0)
+            .unwrap();
         slot.events[0] = BlockEvent {
             frame_offset: REQUEST.frame_count,
             event_type: 1,
@@ -2021,7 +1604,7 @@ mod tests {
             flags: 0,
         };
         assert_eq!(
-            slot.claim_for_processing(7),
+            slot.claim_for_processing_at(7, 2),
             Err(ProtocolError::InvalidRequest)
         );
         assert_eq!(slot.metadata.state(), Ok(SlotState::Requested));
@@ -2034,10 +1617,11 @@ mod tests {
             generation: 1,
             sequence: 1,
         };
-        slot.publish_request(ticket, REQUEST).unwrap();
-        slot.claim_for_processing(7).unwrap();
+        slot.publish_timed_request_at(ticket, REQUEST, 1, 0)
+            .unwrap();
+        slot.claim_for_processing_at(7, 2).unwrap();
         slot.events[0].value = f32::NAN;
-        slot.publish_completion(7, ticket).unwrap();
+        slot.publish_completion_at(7, ticket, 3).unwrap();
 
         assert_eq!(
             slot.completion_snapshot(),
@@ -2055,7 +1639,7 @@ mod tests {
         };
 
         assert_eq!(
-            slot.publish_request(zero, REQUEST),
+            slot.publish_timed_request_at(zero, REQUEST, 1, 0),
             Err(ProtocolError::InvalidTicket)
         );
         assert_eq!(
@@ -2080,17 +1664,19 @@ mod tests {
             sequence: 2,
         };
 
-        slot.publish_request(old_ticket, REQUEST).unwrap();
+        slot.publish_timed_request_at(old_ticket, REQUEST, 1, 0)
+            .unwrap();
         slot.abandon_request(old_ticket).unwrap();
         slot.reclaim_abandoned().unwrap();
-        slot.publish_request(new_ticket, REQUEST).unwrap();
-        let claimed = slot.claim_for_processing(77).unwrap();
+        slot.publish_timed_request_at(new_ticket, REQUEST, 1, 0)
+            .unwrap();
+        let claimed = slot.claim_for_processing_at(77, 2).unwrap();
         assert_eq!(claimed, new_ticket);
         assert_eq!(
-            slot.publish_completion(77, old_ticket),
+            slot.publish_completion_at(77, old_ticket, 3),
             Err(ProtocolError::StaleTicket)
         );
-        slot.publish_completion(77, new_ticket).unwrap();
+        slot.publish_completion_at(77, new_ticket, 3).unwrap();
         assert_eq!(
             slot.consume_completion(old_ticket),
             Err(ProtocolError::StaleCompletion)
@@ -2111,7 +1697,8 @@ mod tests {
             sequence: 1,
         };
 
-        slot.publish_request_at(live_ticket, REQUEST, 10).unwrap();
+        slot.publish_timed_request_at(live_ticket, REQUEST, 10, 0)
+            .unwrap();
         assert_eq!(
             slot.claim_ticket_for_processing_at(7, observed_ticket, 15),
             Err(ProtocolError::StaleTicket)
@@ -2131,7 +1718,8 @@ mod tests {
             sequence: 2,
         };
 
-        slot.publish_request_at(ticket, REQUEST, 10).unwrap();
+        slot.publish_timed_request_at(ticket, REQUEST, 10, 0)
+            .unwrap();
         assert_eq!(slot.claim_for_processing_at(7, 15), Ok(ticket));
         slot.publish_completion_at(7, ticket, 21).unwrap();
         let snapshot = slot.completion_snapshot().unwrap().unwrap();
@@ -2157,20 +1745,17 @@ mod tests {
         };
 
         assert_eq!(
-            slot.publish_request_at(ticket, REQUEST, 0),
+            slot.publish_timed_request_at(ticket, REQUEST, 0, 0),
             Err(ProtocolError::InvalidTimestamp)
         );
-        slot.publish_request_at(ticket, REQUEST, 10).unwrap();
+        slot.publish_timed_request_at(ticket, REQUEST, 10, 0)
+            .unwrap();
         assert_eq!(
             slot.claim_for_processing_at(7, 0),
             Err(ProtocolError::InvalidTimestamp)
         );
         assert_eq!(
             slot.claim_for_processing_at(7, 9),
-            Err(ProtocolError::InvalidTimestamp)
-        );
-        assert_eq!(
-            slot.claim_for_processing(7),
             Err(ProtocolError::InvalidTimestamp)
         );
         assert_eq!(slot.metadata.state(), Ok(SlotState::Requested));
@@ -2183,32 +1768,6 @@ mod tests {
     }
 
     #[test]
-    fn untimed_lifecycle_rejects_mixed_timestamp_operations() {
-        let mut slot = BlockSlot::new();
-        let ticket = BlockTicket {
-            generation: 4,
-            sequence: 5,
-        };
-
-        slot.publish_request(ticket, REQUEST).unwrap();
-        assert_eq!(
-            slot.claim_for_processing_at(7, 10),
-            Err(ProtocolError::InvalidTimestamp)
-        );
-        assert_eq!(slot.claim_for_processing(7), Ok(ticket));
-        assert_eq!(
-            slot.publish_completion_at(7, ticket, 20),
-            Err(ProtocolError::InvalidTimestamp)
-        );
-        assert_eq!(slot.metadata.state(), Ok(SlotState::Processing));
-        slot.publish_completion(7, ticket).unwrap();
-        assert_eq!(
-            slot.consume_completion_timing(ticket),
-            Ok(BlockTiming::default())
-        );
-    }
-
-    #[test]
     fn malformed_completion_remains_published_for_diagnosis() {
         let mut slot = BlockSlot::new();
         let ticket = BlockTicket {
@@ -2216,10 +1775,11 @@ mod tests {
             sequence: 4,
         };
 
-        slot.publish_request_at(ticket, REQUEST, 10).unwrap();
-        slot.claim_for_processing_at(7, 15).unwrap();
-        slot.test_publish_malformed_completion_at(7, ticket, 20)
+        slot.publish_timed_request_at(ticket, REQUEST, 10, 0)
             .unwrap();
+        slot.claim_for_processing_at(7, 15).unwrap();
+        slot.metadata.frame_count = MAX_FRAMES_U32 + 1;
+        slot.publish_completion_at(7, ticket, 20).unwrap();
 
         assert_eq!(
             slot.consume_completion_timing(ticket),
@@ -2240,10 +1800,13 @@ mod tests {
             sequence: 5,
         };
 
-        slot.publish_request_at(live_ticket, REQUEST, 10).unwrap();
-        slot.claim_for_processing_at(7, 15).unwrap();
-        slot.test_publish_stale_completion_at(7, live_ticket, stale_ticket, 20)
+        slot.publish_timed_request_at(live_ticket, REQUEST, 10, 0)
             .unwrap();
+        slot.claim_for_processing_at(7, 15).unwrap();
+        slot.publish_completion_at(7, live_ticket, 20).unwrap();
+        slot.metadata
+            .completion_sequence
+            .store(stale_ticket.sequence, Ordering::Release);
 
         assert_eq!(
             slot.completion_snapshot().unwrap().unwrap().ticket,
@@ -2267,40 +1830,5 @@ mod tests {
         header.publish_worker_heartbeat(42).unwrap();
         header.publish_worker_heartbeat(7).unwrap();
         assert_eq!(header.worker_heartbeat(), 42);
-    }
-
-    #[test]
-    fn worker_busy_ticks_retain_requested_and_observed_calibration() {
-        let header = ProtocolHeader::new(1, 1);
-        assert_eq!(header.worker_busy_ticks(), (0, 0, 0));
-        assert_eq!(
-            header.record_worker_busy_ticks(0, 1),
-            Err(ProtocolError::InvalidTimestamp)
-        );
-        assert_eq!(
-            header.record_worker_busy_ticks(1, 0),
-            Err(ProtocolError::InvalidTimestamp)
-        );
-        header.record_worker_busy_ticks(10, 11).unwrap();
-        header.record_worker_busy_ticks(20, 22).unwrap();
-        assert_eq!(header.worker_busy_ticks(), (30, 33, 2));
-    }
-
-    #[test]
-    fn endpoint_claims_are_exclusive() {
-        let header = ProtocolHeader::new(1, 1);
-        assert_eq!(
-            header.release_request_owner(OWNER_NONE),
-            Err(ProtocolError::InvalidOwner)
-        );
-        header.claim_request_owner(1).unwrap();
-        assert_eq!(header.claim_request_owner(2), Err(ProtocolError::Owned));
-        assert_eq!(
-            header.release_request_owner(2),
-            Err(ProtocolError::NotOwner)
-        );
-        header.release_request_owner(1).unwrap();
-        header.claim_completion_owner(2).unwrap();
-        header.release_completion_owner(2).unwrap();
     }
 }

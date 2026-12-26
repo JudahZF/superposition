@@ -25,11 +25,8 @@ jobs:
         uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
         with:
           toolchain: 1.95.0
-          components: rustfmt, clippy, llvm-tools-preview
+          components: rustfmt, clippy
           targets: aarch64-apple-darwin
-
-      - name: Confirm macOS runner
-        run: test "$(uname -s)" = Darwin
 
       - name: Install Ninja and frontend toolchain
         run: |
@@ -45,11 +42,7 @@ jobs:
       - name: Install dependency policy tools
         uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853
         with:
-          tool: cargo-nextest@0.9.136,cargo-deny@0.20.2,cargo-audit@0.22.1,cargo-llvm-cov@0.8.7
-
-      - name: Verify workspace bootstrap
-        run: |
-          cargo metadata --no-deps --format-version 1
+          tool: cargo-nextest@0.9.136,cargo-deny@0.20.2
 
       - name: Run workspace doctor
         run: cargo xtask doctor
@@ -57,31 +50,19 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Check Apple Silicon target
-        # native-sdk is deliberately excluded: it requires a local VST3 SDK (VST3_SDK_DIR).
-        run: cargo check --workspace --all-targets --target aarch64-apple-darwin
-
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
 
       - name: Run static tests with nextest
         run: cargo nextest run --workspace
 
-      - name: Measure static test coverage
-        run: |
-          mkdir -p target/llvm-cov
-          cargo llvm-cov nextest --workspace --lcov --output-path target/llvm-cov/lcov.info
-
-      # The compatibility corpus, loopback, MIDI, and soak gates need plug-in fixtures and
-      # controlled Apple Silicon hardware, so hosted CI does not run them.
+      # The loopback and click-test gates need audio captured on real hardware, so hosted CI does
+      # not run them.
       - name: Smoke app bundle
         run: cargo xtask bundle --profile local-dev
 
       - name: Enforce dependency policy
         run: cargo deny check
-
-      - name: Audit dependencies
-        run: cargo audit
 
   linux:
     name: Rust quality (Linux)

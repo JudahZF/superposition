@@ -416,7 +416,7 @@ impl WorkerHarness {
             sidechain_slots: 0,
         };
         let ticket = bank
-            .request_block_at(slot_index, request, now_tick())
+            .request_timed_block_at(slot_index, request, now_tick(), 0)
             .map_err(|error| format!("could not publish block request: {error}"))?;
         let deadline = Instant::now() + BLOCK_TIMEOUT;
         loop {
@@ -519,36 +519,6 @@ fn release_completed_slot(
     let slot = bank.slot_mut(slot_index).ok_or("slot exists")?;
     slot.consume_completion(ticket)
         .map_err(|error| format!("could not consume completion: {error}"))
-}
-
-#[test]
-#[ignore = "manual diagnosis probe"]
-fn debug_probe_rebuild_lifecycle() {
-    let Some(plugin) = discover_plugin() else {
-        return;
-    };
-    let mut harness = WorkerHarness::launch(&plugin).expect("launch worker");
-    let started = Instant::now();
-    let rebuild = harness.rebuild_topology(&plugin, &[0]);
-    eprintln!(
-        "rebuild after {:?}: {:?}",
-        started.elapsed(),
-        rebuild.as_ref().map(|()| "ok")
-    );
-    for round in 0..20 {
-        thread::sleep(Duration::from_millis(100));
-        let health = harness.request(ControlOperation::QueryHealth, None, &[]);
-        let status = harness.child.try_wait();
-        eprintln!(
-            "round {round}: health {:?}; child {:?}",
-            health.as_ref().map(ControlResponse::status),
-            status
-        );
-        if health.is_err() {
-            eprintln!("harness detail: {}", harness.drain_output());
-            break;
-        }
-    }
 }
 
 #[test]
@@ -1159,7 +1129,11 @@ fn parameter_metadata_and_writes_stay_in_protocol() {
     }
     // Capture-state on an out-of-range slot must be an error response, never a disconnect.
     let response = harness
-        .request(ControlOperation::CaptureState, Some(slot_identity(7)), &[])
+        .request(
+            ControlOperation::BeginStateCapture,
+            Some(slot_identity(7)),
+            &[],
+        )
         .expect("empty-slot capture still yields a correlated response");
     assert_ne!(
         response.status(),
@@ -1169,26 +1143,6 @@ fn parameter_metadata_and_writes_stay_in_protocol() {
     harness
         .request_ok(ControlOperation::QueryHealth, None, &[])
         .expect("health after rejected capture");
-    harness.shutdown().expect("clean shutdown");
-}
-
-/// The worker must never accept a shared-memory block for a stale generation: this mirrors the
-/// host publishing against a mismatched bank after replacement.
-#[test]
-fn worker_ignores_foreign_generation_requests() {
-    let Some(plugin) = discover_plugin() else {
-        return;
-    };
-    let mut harness = WorkerHarness::launch(&plugin).expect("launch worker");
-    harness
-        .rebuild_topology(&plugin, &[0])
-        .expect("rebuild with one real plug-in");
-    // A valid block still processes afterwards, proving the worker loop stayed healthy.
-    let output = harness.process_block(128, 0.5).expect("processed block");
-    assert_eq!(output.len(), 256);
-    let _ = harness
-        .request(ControlOperation::QueryHealth, None, &[])
-        .expect("health stays correlated");
     harness.shutdown().expect("clean shutdown");
 }
 

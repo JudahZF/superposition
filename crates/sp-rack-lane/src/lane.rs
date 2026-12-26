@@ -12,8 +12,7 @@ use sp_shared_memory::{
     BlockRequest, BlockSlot, BlockTicket, BlockTiming, ProtocolError, SlotState,
 };
 use sp_shared_memory_os::{
-    MappedBankMetadata, MappedRackBanks, MonotonicClock, RackRecoverySignal, RackRecoveryState,
-    SharedMemoryRegion,
+    MappedRackBanks, MonotonicClock, RackRecoverySignal, RackRecoveryState, SharedMemoryRegion,
 };
 
 use crate::{
@@ -199,7 +198,7 @@ pub struct LiveRequest {
 pub struct RackLane {
     clock: MonotonicClock,
     banks: MappedRackBanks,
-    recovery: Option<Arc<RackRecoverySignal>>,
+    recovery: Arc<RackRecoverySignal>,
     gate: RackGate,
     live: Option<LiveRequest>,
     outcome: GateOutcome,
@@ -212,11 +211,10 @@ pub struct RackLane {
 
 impl RackLane {
     /// Creates a lane over a stable bank pair. Build it off the real-time thread.
-    #[must_use]
-    pub fn new(
+    fn new(
         clock: MonotonicClock,
         banks: MappedRackBanks,
-        recovery: Option<Arc<RackRecoverySignal>>,
+        recovery: Arc<RackRecoverySignal>,
     ) -> Self {
         Self {
             clock,
@@ -252,7 +250,7 @@ impl RackLane {
         // bank has no worker and has completed any prior retirement.
         #[allow(unsafe_code, reason = "documented bank-pair lifecycle contract")]
         let banks = unsafe { MappedRackBanks::from_indexed_regions(regions, active_index) }?;
-        Ok(Self::new(clock, banks, Some(recovery)))
+        Ok(Self::new(clock, banks, recovery))
     }
 
     /// Writes fresh banks into a VM port's region and makes a lane over them: bank 0 active
@@ -260,7 +258,7 @@ impl RackLane {
     /// eventfd of the guest's vector on the port ([`sp_shared_memory_os::create_port_banks`]).
     ///
     /// The control plane calls it only after the guest agent has confirmed that no worker
-    /// runs on the port (the one-owner rule of the VM plan), and holds one lane per port.
+    /// runs on the port (one owner per port), and holds one lane per port.
     ///
     /// # Errors
     /// Returns an error for a port region that is too small, a zero or largest generation,
@@ -285,13 +283,13 @@ impl RackLane {
         #[allow(unsafe_code, reason = "documented VM port ownership contract")]
         let banks =
             unsafe { sp_shared_memory_os::create_port_banks(memory, port, generation, doorbell) }?;
-        Ok(Self::new(clock, banks, Some(recovery)))
+        Ok(Self::new(clock, banks, recovery))
     }
 
-    /// The worker recovery signal, when the lane has one.
+    /// The worker recovery signal.
     #[must_use]
-    pub fn recovery(&self) -> Option<&Arc<RackRecoverySignal>> {
-        self.recovery.as_ref()
+    pub fn recovery(&self) -> &Arc<RackRecoverySignal> {
+        &self.recovery
     }
 
     /// The bank pair, for reading names, metadata, and header counters.
@@ -341,14 +339,12 @@ impl RackLane {
     /// nor trusts its bank header until the handoff ends.
     #[must_use]
     pub fn is_quiescing(&self) -> bool {
-        self.recovery.as_ref().is_some_and(|recovery| {
-            matches!(
-                recovery.state(),
-                RackRecoveryState::QuiesceRequested
-                    | RackRecoveryState::Quiescent
-                    | RackRecoveryState::ReplacementReady { .. }
-            )
-        })
+        matches!(
+            self.recovery.state(),
+            RackRecoveryState::QuiesceRequested
+                | RackRecoveryState::Quiescent
+                | RackRecoveryState::ReplacementReady { .. }
+        )
     }
 
     /// The latency the active worker publishes (its chain's total), or `None` while the
@@ -528,7 +524,7 @@ impl RackLane {
         self.record_deadline_diagnostics(block_index, self.clock.now_ticks());
         self.release_live_request();
         let prior = self.gate.state();
-        self.outcome = self.gate.deadline_expired_hard(block_index);
+        self.outcome = self.gate.deadline_expired(block_index);
         self.record_outcome(prior);
     }
 
@@ -573,22 +569,7 @@ impl RackLane {
     /// Advances the control plane's bank handoff by one step. Real-time safe. The host calls it
     /// once per block ([`Self::begin_block`]), or while stopped, as the handoff's only driver.
     pub fn service_recovery(&mut self, block_index: u64) {
-        let Some(state) = self.recovery.as_ref().map(|recovery| recovery.state()) else {
-            return;
-        };
-        if matches!(
-            state,
-            RackRecoveryState::Idle
-                | RackRecoveryState::ReplacementActive { .. }
-                | RackRecoveryState::Quiescent
-        ) {
-            return;
-        }
-        // Cloned only while a handoff step is due, so a steady block touches no reference count.
-        let Some(recovery) = self.recovery.clone() else {
-            return;
-        };
-        match state {
+        match self.recovery.state() {
             RackRecoveryState::Idle
             | RackRecoveryState::ReplacementActive { .. }
             | RackRecoveryState::Quiescent => {}
@@ -597,7 +578,7 @@ impl RackLane {
                 if !matches!(self.gate.state(), RackGateState::Closed { .. }) {
                     self.close_dispatch(block_index);
                 }
-                let _ = recovery.mark_quiescent();
+                let _ = self.recovery.mark_quiescent();
             }
             RackRecoveryState::ReplacementReady {
                 bank_index,
@@ -615,7 +596,9 @@ impl RackLane {
                 {
                     self.gate.reset_after_replacement();
                     self.outcome = GateOutcome::DispatchAllowed;
-                    let _ = recovery.mark_replacement_active(retiring.identity.index);
+                    let _ = self
+                        .recovery
+                        .mark_replacement_active(retiring.identity.index);
                 }
             }
             RackRecoveryState::RetiredReset {
@@ -626,71 +609,14 @@ impl RackLane {
                     .banks
                     .acknowledge_external_retirement(bank_index, generation)
                     .is_ok()
-                    && recovery.complete_retirement()
+                    && self.recovery.complete_retirement()
                     && matches!(self.gate.state(), RackGateState::Closed { .. })
                 {
                     // A replacement can itself miss its first deadline while the old
                     // bank is still retiring. Requeue recovery once this handshake is idle.
-                    let _ = recovery.request_quiesce();
+                    let _ = self.recovery.request_quiesce();
                 }
             }
-        }
-    }
-
-    /// The non-active mapping's name, for a replacement worker launch.
-    #[must_use]
-    pub fn inactive_bank_name(&self) -> &str {
-        self.banks.inactive_bank_name()
-    }
-
-    /// Reinitializes the inactive mapping for a replacement worker. A control-plane action; the
-    /// inactive mapping must be quiescent.
-    ///
-    /// # Errors
-    /// Returns an error for a bank that has not been safely retired.
-    pub fn prepare_replacement_bank(&mut self, generation: u64) -> io::Result<MappedBankMetadata> {
-        self.banks.prepare_inactive(generation)
-    }
-
-    /// Switches a closed lane to its prepared replacement bank, at a block boundary. The
-    /// previous bank stays `Retiring` until [`Self::retire_replaced_bank_after_worker_exit`].
-    ///
-    /// # Errors
-    /// Returns an error when a request is still live, the gate is not closed, or the inactive
-    /// bank is not prepared.
-    pub fn activate_prepared_replacement(&mut self) -> io::Result<MappedBankMetadata> {
-        if self.live.is_some() || !matches!(self.gate.state(), RackGateState::Closed { .. }) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "rack must close and retire its live request before bank replacement",
-            ));
-        }
-        let retiring = self.banks.activate_prepared()?;
-        self.gate.reset_after_replacement();
-        self.outcome = GateOutcome::DispatchAllowed;
-        Ok(retiring)
-    }
-
-    /// Makes a replaced mapping inactive after its old worker exits and is reaped.
-    ///
-    /// # Safety
-    /// The old worker must be reaped and all handles to its mapping closed before this call.
-    ///
-    /// # Errors
-    /// Returns an error if the mapping is not the safely retired bank.
-    #[allow(
-        unsafe_code,
-        reason = "forwards the bank pair's documented safety contract"
-    )]
-    pub unsafe fn retire_replaced_bank_after_worker_exit(
-        &mut self,
-        bank_index: usize,
-        next_generation: u64,
-    ) -> io::Result<MappedBankMetadata> {
-        // SAFETY: upheld by this method's safety contract.
-        unsafe {
-            self.banks
-                .retire_after_worker_exit(bank_index, next_generation)
         }
     }
 
@@ -698,12 +624,6 @@ impl RackLane {
     #[cfg(feature = "test-access")]
     pub fn banks_mut(&mut self) -> &mut MappedRackBanks {
         &mut self.banks
-    }
-
-    /// Attaches a recovery signal after construction, for tests.
-    #[cfg(feature = "test-access")]
-    pub fn set_recovery(&mut self, recovery: Arc<RackRecoverySignal>) {
-        self.recovery = Some(recovery);
     }
 
     fn close_dispatch(&mut self, block_index: u64) {
@@ -728,9 +648,7 @@ impl RackLane {
             }
             // A hard deadline miss abandons the live slot and closes this gate. The stable
             // bank must be retired before any further request can reach this lane.
-            if let Some(recovery) = &self.recovery {
-                let _ = recovery.request_quiesce();
-            }
+            let _ = self.recovery.request_quiesce();
         }
     }
 

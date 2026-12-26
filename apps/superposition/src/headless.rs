@@ -220,7 +220,6 @@ fn scan() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(audio_backend)]
 fn list_devices() -> Result<(), String> {
     let devices = crate::platform_audio::enumerate_devices()
         .map_err(|error| format!("audio device discovery failed: {error}"))?;
@@ -246,12 +245,6 @@ fn list_devices() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(audio_backend))]
-fn list_devices() -> Result<(), String> {
-    Err("audio device discovery requires macOS or Linux".to_owned())
-}
-
-#[cfg(audio_backend)]
 fn list_midi_ports() -> Result<(), String> {
     let ports = sp_midi::MidirInput::enumerate_ports()
         .map_err(|error| format!("MIDI input discovery failed: {error}"))?;
@@ -264,12 +257,6 @@ fn list_midi_ports() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(audio_backend))]
-fn list_midi_ports() -> Result<(), String> {
-    Err("MIDI input discovery requires macOS or Linux".to_owned())
-}
-
-#[cfg(audio_backend)]
 #[allow(
     clippy::too_many_lines,
     reason = "live host lifetime and teardown stay together"
@@ -385,8 +372,7 @@ fn host(options: &HostOptions) -> Result<(), String> {
     let mut control = prepared.control;
     let _mapping_publisher = prepared.mapping_publisher;
     let _mappings = prepared.mappings;
-    let mut endpoint =
-        PlatformAudioEndpoint::with_renderer(renderer).allow_device_reconfiguration();
+    let mut endpoint = PlatformAudioEndpoint::with_renderer(renderer);
     endpoint
         .start_route(route)
         .map_err(|error| format!("audio could not start: {error}"))?;
@@ -663,7 +649,6 @@ fn host(options: &HostOptions) -> Result<(), String> {
     }
 }
 
-#[cfg(audio_backend)]
 fn record_meter_max(
     meter: sp_engine::RackMeterSnapshot,
     peaks: &mut [f32; 2],
@@ -677,7 +662,6 @@ fn record_meter_max(
     *clipped |= meter.clipped;
 }
 
-#[cfg(audio_backend)]
 #[derive(Clone, Copy)]
 enum DeviceDirection {
     Input,
@@ -695,7 +679,6 @@ fn select_device<'a>(
     Ok(device)
 }
 
-#[cfg(audio_backend)]
 fn select_device_for_direction<'a>(
     devices: &'a [crate::platform_audio::PlatformAudioDevice],
     requested: &str,
@@ -743,7 +726,6 @@ fn select_device_for_direction<'a>(
     Ok(selected)
 }
 
-#[cfg(audio_backend)]
 fn select_midi_port<'a>(
     ports: &'a [sp_midi::MidiPortInfo],
     requested: &str,
@@ -761,11 +743,6 @@ fn select_midi_port<'a>(
             "MIDI input name {requested:?} is ambiguous; use an exact port ID"
         )),
     }
-}
-
-#[cfg(not(audio_backend))]
-fn host(_options: &HostOptions) -> Result<(), String> {
-    Err("live audio requires macOS or Linux".to_owned())
 }
 
 #[cfg(test)]
@@ -1006,7 +983,6 @@ mod tests {
         }
     }
 
-    #[cfg(audio_backend)]
     #[test]
     fn validates_selected_device_direction_and_buffer_size() {
         use crate::platform_audio::PlatformAudioDevice;
@@ -1089,7 +1065,6 @@ mod tests {
         );
     }
 
-    #[cfg(audio_backend)]
     #[test]
     fn selects_only_an_exact_or_unique_midi_input() {
         use sp_midi::{MidiPortId, MidiPortInfo};

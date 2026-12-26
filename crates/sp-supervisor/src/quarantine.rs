@@ -62,12 +62,6 @@ impl QuarantineTable {
         }
     }
 
-    /// Creates an empty table with the default threshold of three failures.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_threshold(3)
-    }
-
     /// Records a scan or worker failure and returns whether the fingerprint is quarantined.
     pub fn record_failure(
         &mut self,
@@ -109,23 +103,6 @@ impl QuarantineTable {
     pub fn clear(&mut self, fingerprint: &BundleFingerprint) -> Option<QuarantineRecord> {
         self.records.remove(fingerprint)
     }
-
-    /// Clears all failure and quarantine state.
-    pub fn clear_all(&mut self) {
-        self.records.clear();
-    }
-
-    /// Returns the configured failure threshold.
-    #[must_use]
-    pub const fn threshold(&self) -> u32 {
-        self.threshold
-    }
-}
-
-impl Default for QuarantineTable {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -143,12 +120,6 @@ pub struct QuarantinedPlugin {
 }
 
 impl QuarantinedPlugin {
-    /// Returns the fingerprint blocked from worker launch.
-    #[must_use]
-    pub const fn fingerprint(&self) -> &BundleFingerprint {
-        &self.fingerprint
-    }
-
     /// Returns the failure count that triggered quarantine.
     #[must_use]
     pub const fn failure_count(&self) -> u32 {
@@ -219,12 +190,6 @@ impl PersistentQuarantine {
         Ok(Self { path, table })
     }
 
-    /// Returns the backing file path.
-    #[must_use]
-    pub fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-
     /// Returns the in-memory quarantine state.
     #[must_use]
     pub const fn table(&self) -> &QuarantineTable {
@@ -275,16 +240,6 @@ impl PersistentQuarantine {
     /// Returns an error if the updated state cannot be stored.
     pub fn clear(&mut self, fingerprint: &BundleFingerprint) -> std::io::Result<()> {
         self.table.clear(fingerprint);
-        self.save()
-    }
-
-    /// Clears every fingerprint and atomically persists the updated state.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the updated state cannot be stored.
-    pub fn clear_all(&mut self) -> std::io::Result<()> {
-        self.table.clear_all();
         self.save()
     }
 

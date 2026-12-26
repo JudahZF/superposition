@@ -5,7 +5,6 @@
 
 mod linux_bundle;
 mod outcome;
-mod scan_isolation;
 mod verification;
 mod wine;
 
@@ -19,71 +18,6 @@ use std::{
 use serde_json::Value;
 
 use outcome::CommandError;
-
-const REQUIRED_DIRECTORIES: &[&str] = &[
-    "apps/superposition",
-    "helpers/sp-plugin-worker",
-    "helpers/sp-plugin-scanner",
-    "crates/sp-model",
-    "crates/sp-protocol",
-    "crates/sp-shared-memory",
-    "crates/sp-shared-memory-os",
-    "crates/sp-rack-lane",
-    "crates/sp-engine",
-    "crates/sp-audio-io",
-    "crates/sp-vst3",
-    "crates/sp-supervisor",
-    "crates/sp-session",
-    "crates/sp-midi",
-    "web",
-    "tools/xtask",
-    "compatibility",
-];
-
-const REQUIRED_PATHS: &[&str] = &[
-    "Cargo.toml",
-    "Cargo.lock",
-    ".cargo/config.toml",
-    ".github/workflows/ci.yml",
-    "rust-toolchain.toml",
-    "deny.toml",
-    "compatibility/corpus.toml",
-    "apps/superposition/Cargo.toml",
-    "apps/superposition/src/main.rs",
-    "helpers/sp-plugin-worker/Cargo.toml",
-    "helpers/sp-plugin-worker/src/main.rs",
-    "helpers/sp-plugin-scanner/Cargo.toml",
-    "helpers/sp-plugin-scanner/src/main.rs",
-    "crates/sp-model/Cargo.toml",
-    "crates/sp-model/src/lib.rs",
-    "crates/sp-protocol/Cargo.toml",
-    "crates/sp-protocol/src/lib.rs",
-    "crates/sp-shared-memory/Cargo.toml",
-    "crates/sp-shared-memory/src/lib.rs",
-    "crates/sp-shared-memory-os/Cargo.toml",
-    "crates/sp-shared-memory-os/src/lib.rs",
-    "crates/sp-rack-lane/Cargo.toml",
-    "crates/sp-rack-lane/src/lib.rs",
-    "crates/sp-engine/Cargo.toml",
-    "crates/sp-engine/src/lib.rs",
-    "crates/sp-audio-io/Cargo.toml",
-    "crates/sp-audio-io/src/lib.rs",
-    "crates/sp-audio-io-macos/Cargo.toml",
-    "crates/sp-audio-io-macos/src/lib.rs",
-    "crates/sp-vst3/Cargo.toml",
-    "crates/sp-vst3/src/lib.rs",
-    "crates/sp-supervisor/Cargo.toml",
-    "crates/sp-supervisor/src/lib.rs",
-    "crates/sp-session/Cargo.toml",
-    "crates/sp-session/src/lib.rs",
-    "crates/sp-midi/Cargo.toml",
-    "crates/sp-midi/src/lib.rs",
-    "web/package.json",
-    "web/src/lib/tokens.ts",
-    "web/src/index.css",
-    "tools/xtask/Cargo.toml",
-    "tools/xtask/src/main.rs",
-];
 
 /// A dependency graph keyed by Cargo package name.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -244,12 +178,8 @@ fn run(arguments: &[String]) -> Result<u8, XtaskError> {
             println!("{}", usage());
             return Ok(0);
         }
-        "host-checker" => verification::run_host_checker,
-        "compatibility" => verification::run_compatibility,
         "loopback" => verification::run_loopback,
         "click-test" => verification::run_click_test,
-        "midi-timing" => verification::run_midi_timing,
-        "soak" => verification::run_soak,
         "bundle" => verification::run_bundle,
         _ => {
             return Err(XtaskError::Standard(format!(
@@ -270,13 +200,9 @@ fn usage() -> String {
          wine-bridge   build the sp_wine_bridge unixlib into <target dir>/wine-bridge\n  \
          wine-check    run the Windows shared-memory client under Wine and time its wakes\n  \
          windows-helpers [--release] [--out DIR]\n                build the Windows plug-in helpers and bridge into DIR/windows and DIR/wine-bridge\n  \
-         lane-soak [--build-only] [sp-lane-soak options]\n                build the lane workers and bridge, then soak racks on Lambda's block timing\n  {}\n  {}\n  {}\n  {}\n  {}\n  {}\n  {}",
-        verification::usage_host_checker(),
-        verification::usage_compatibility(),
+         lane-soak [--build-only] [sp-lane-soak options]\n                build the lane workers and bridge, then soak racks on Lambda's block timing\n  {}\n  {}\n  {}",
         verification::usage_loopback(),
         verification::usage_click_test(),
-        verification::usage_midi_timing(),
-        verification::usage_soak(),
         verification::usage_bundle(),
     )
 }
@@ -294,7 +220,6 @@ fn run_doctor(workspace_root: &Path) -> Result<(), String> {
         platform_check(),
         toolchain_check(workspace_root),
         required_tooling_check(),
-        required_paths_check(workspace_root),
     ];
     if cfg!(target_os = "linux") {
         implementation_checks.push(linux_tooling_check());
@@ -317,9 +242,6 @@ fn run_doctor(workspace_root: &Path) -> Result<(), String> {
     for check in &implementation_checks {
         check.print();
     }
-
-    print_hardware_certification_status();
-    print_qualification_tooling();
 
     if failures == 0 {
         println!("Implementation readiness passed; hardware certification remains pending.");
@@ -405,8 +327,8 @@ fn required_tooling_check() -> CheckResult {
         .collect();
 
     // Reads the sysroot instead of asking rustup, so Nix toolchains pass too.
-    match rustc_sysroot_and_host() {
-        Some((sysroot, host)) => {
+    match rustc_sysroot() {
+        Some(sysroot) => {
             let rustlib = sysroot.join("lib/rustlib");
             missing.extend(
                 REQUIRED_TARGETS
@@ -414,10 +336,6 @@ fn required_tooling_check() -> CheckResult {
                     .filter(|target| !rustlib.join(target).join("lib").is_dir())
                     .map(|target| format!("{target} target")),
             );
-            let profdata = rustlib.join(&host).join("bin/llvm-profdata");
-            if !profdata.is_file() {
-                missing.push("llvm-tools-preview component".to_owned());
-            }
         }
         None => missing.push("rustc sysroot".to_owned()),
     }
@@ -426,7 +344,7 @@ fn required_tooling_check() -> CheckResult {
         CheckResult::pass(
             "required verification tooling",
             format!(
-                "rustfmt, Clippy, llvm-tools-preview, nextest, cargo-deny, cargo-audit, cargo-llvm-cov, and the {} target(s) are installed",
+                "rustfmt, Clippy, nextest, cargo-deny, and the {} target(s) are installed",
                 REQUIRED_TARGETS.join(", ")
             ),
         )
@@ -439,24 +357,16 @@ fn required_tooling_check() -> CheckResult {
     }
 }
 
-/// The toolchain's sysroot and host triple, from `rustc`.
-fn rustc_sysroot_and_host() -> Option<(PathBuf, String)> {
+/// The toolchain's sysroot, from `rustc`.
+fn rustc_sysroot() -> Option<PathBuf> {
     let sysroot = Command::new("rustc")
         .args(["--print", "sysroot"])
         .output()
         .ok()
         .filter(|output| output.status.success())?;
-    let version = Command::new("rustc")
-        .arg("-vV")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
-    let host = String::from_utf8_lossy(&version.stdout)
-        .lines()
-        .find_map(|line| line.strip_prefix("host: "))?
-        .to_owned();
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim());
-    Some((sysroot, host))
+    Some(PathBuf::from(
+        String::from_utf8_lossy(&sysroot.stdout).trim(),
+    ))
 }
 
 /// The programs a Linux checkout needs to build the Windows helpers and run Wine, editor, and
@@ -522,14 +432,6 @@ const REQUIRED_VERIFICATION_TOOLS: &[ToolRequirement] = &[
         name: "cargo-deny",
         arguments: &["deny", "--version"],
     },
-    ToolRequirement {
-        name: "cargo-audit",
-        arguments: &["audit", "--version"],
-    },
-    ToolRequirement {
-        name: "cargo-llvm-cov",
-        arguments: &["llvm-cov", "--version"],
-    },
 ];
 
 fn command_succeeds(program: &str, arguments: &[&str]) -> bool {
@@ -537,43 +439,6 @@ fn command_succeeds(program: &str, arguments: &[&str]) -> bool {
         .args(arguments)
         .output()
         .is_ok_and(|output| output.status.success())
-}
-
-fn print_hardware_certification_status() {
-    println!("\nHardware certification (not evaluated by doctor):");
-    println!(
-        "[PENDING] Attached-device verification: doctor does not inspect loopback, click, MIDI timing, or soak results."
-    );
-    println!(
-        "          Action: run `cargo xtask loopback`, `click-test`, `midi-timing`, and `soak` with captured evidence on the designated host."
-    );
-}
-
-fn print_qualification_tooling() {
-    println!("\nQualification tooling:");
-    println!(
-        "[REQUIRED] Static verification: cargo nextest, cargo-deny, cargo-audit, cargo-llvm-cov, rustfmt, Clippy, and the {} target(s).",
-        REQUIRED_TARGETS.join(", ")
-    );
-    println!(
-        "[REQUIRED FOR HARDWARE CERTIFICATION] A dedicated Apple Silicon host with a fixed 48 kHz stereo output route (for example, BlackHole), or a Linux host with a chosen JACK audio interface (none chosen yet)."
-    );
-    let sdk = env::var_os("VST3_SDK_DIR").is_some_and(|path| Path::new(&path).is_dir());
-    let cmake = command_succeeds("cmake", &["--version"]);
-    let xcodebuild = command_succeeds("xcodebuild", &["-version"]);
-    println!(
-        "[OPTIONAL] VST3 SDK HostChecker: VST3_SDK_DIR={}, cmake={}, xcodebuild={}; required only when running SDK sample or HostChecker qualification.",
-        availability(sdk),
-        availability(cmake),
-        availability(xcodebuild),
-    );
-    println!(
-        "[OPTIONAL] A selected MIDI source and a licensed plug-in corpus are needed only for their corresponding hardware verification runs."
-    );
-}
-
-const fn availability(available: bool) -> &'static str {
-    if available { "available" } else { "not found" }
 }
 
 fn configured_toolchain(workspace_root: &Path) -> Result<String, String> {
@@ -591,36 +456,6 @@ fn parse_toml_string(remainder: &str) -> Option<String> {
     let value = remainder.trim_start().strip_prefix('=')?.trim();
     let value = value.strip_prefix('"')?.strip_suffix('"')?;
     (!value.is_empty()).then(|| value.to_owned())
-}
-
-fn required_paths_check(workspace_root: &Path) -> CheckResult {
-    let missing_directories = REQUIRED_DIRECTORIES
-        .iter()
-        .filter(|relative_path| !workspace_root.join(relative_path).is_dir())
-        .map(|relative_path| format!("directory {relative_path}"))
-        .collect::<Vec<_>>();
-    let missing_files = REQUIRED_PATHS
-        .iter()
-        .filter(|relative_path| !workspace_root.join(relative_path).is_file())
-        .map(|relative_path| format!("file {relative_path}"))
-        .collect::<Vec<_>>();
-    let missing = missing_directories
-        .into_iter()
-        .chain(missing_files)
-        .collect::<Vec<_>>();
-
-    if missing.is_empty() {
-        CheckResult::pass(
-            "required workspace layout",
-            "all required directories and files are present",
-        )
-    } else {
-        CheckResult::fail(
-            "required workspace layout",
-            format!("missing {}", missing.join(", ")),
-            "Restore the missing directories or files.",
-        )
-    }
 }
 
 fn cargo_metadata(workspace_root: &Path) -> Result<PackageGraph, String> {
@@ -745,12 +580,8 @@ fn dependency_boundary_check(graph: &PackageGraph) -> CheckResult {
     ];
     let layer_violations = lower_layers
         .iter()
-        .flat_map(|root| {
-            ["superposition", "sp-ui"]
-                .into_iter()
-                .filter(move |target| graph.contains_path(root, target))
-                .map(move |target| format!("{root} -> {target}"))
-        })
+        .filter(|root| graph.contains_path(root, "superposition"))
+        .map(|root| format!("{root} -> superposition"))
         .collect::<Vec<_>>();
     // Lambda drives lanes from its own task pool, so the lane crate stays free of
     // Superposition's engine and session model.
@@ -767,7 +598,7 @@ fn dependency_boundary_check(graph: &PackageGraph) -> CheckResult {
     {
         CheckResult::pass(
             "dependency boundary",
-            "VST3 loading is helper-only, lower layers do not depend on the app or UI, and \
+            "VST3 loading is helper-only, lower layers do not depend on the app, and \
              sp-rack-lane does not depend on the engine or model",
         )
     } else {
@@ -799,17 +630,14 @@ fn dependency_boundary_check(graph: &PackageGraph) -> CheckResult {
         CheckResult::fail(
             "dependency boundary",
             problems.join("; "),
-            "Keep VST3 loading in helpers, remove app/UI dependencies from lower-layer crates, and keep sp-rack-lane free of the engine and model.",
+            "Keep VST3 loading in helpers, remove app dependencies from lower-layer crates, and keep sp-rack-lane free of the engine and model.",
         )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        PackageGraph, REQUIRED_VERIFICATION_TOOLS, availability, dependency_boundary_check,
-        graph_from_metadata, parse_toml_string,
-    };
+    use super::{PackageGraph, dependency_boundary_check, graph_from_metadata, parse_toml_string};
     use serde_json::json;
 
     #[test]
@@ -823,13 +651,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_lower_layer_ui_dependencies() {
+    fn rejects_lower_layer_app_dependencies() {
         let mut graph = PackageGraph::default();
-        graph.insert_edge("sp-engine", "sp-ui");
+        graph.insert_edge("sp-engine", "superposition");
 
         let result = dependency_boundary_check(&graph);
         assert!(!result.passed);
-        assert!(result.detail.contains("sp-engine -> sp-ui"));
+        assert!(result.detail.contains("sp-engine -> superposition"));
     }
 
     #[test]
@@ -881,31 +709,5 @@ mod tests {
             Some("1.95.0".to_owned())
         );
         assert_eq!(parse_toml_string(" = 1.95"), None);
-    }
-
-    #[test]
-    fn requires_the_full_static_verification_toolchain() {
-        let names = REQUIRED_VERIFICATION_TOOLS
-            .iter()
-            .map(|requirement| requirement.name)
-            .collect::<Vec<_>>();
-
-        assert_eq!(
-            names,
-            [
-                "rustfmt",
-                "Clippy",
-                "nextest",
-                "cargo-deny",
-                "cargo-audit",
-                "cargo-llvm-cov",
-            ]
-        );
-    }
-
-    #[test]
-    fn qualification_tool_availability_is_explicit() {
-        assert_eq!(availability(true), "available");
-        assert_eq!(availability(false), "not found");
     }
 }

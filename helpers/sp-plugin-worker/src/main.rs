@@ -2,20 +2,17 @@
 
 mod control_stdio;
 mod control_thread;
-#[cfg(all(feature = "sdk", any(target_os = "macos", test)))]
+#[cfg(any(target_os = "macos", test))]
 mod editor_stream;
-#[cfg(all(feature = "sdk", any(target_os = "macos", test)))]
+#[cfg(any(target_os = "macos", test))]
 mod remote_input;
-#[cfg(feature = "sdk")]
 mod segment_chain;
-#[cfg(feature = "sdk")]
 mod state_transfer;
 #[cfg(windows)]
 mod vm_threads;
 mod worker_runtime;
 
 use std::{
-    cmp, io,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -24,38 +21,32 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(feature = "sdk")]
 use sp_protocol::{
     WORKER_PHASE_CONTROL, WORKER_PHASE_SCANNING, WORKER_PHASE_STOPPING, WORKER_PHASE_WAITING,
     control::{
         BankIdentity, ControlErrorCode, ControlErrorRecord, ControlOperation, ControlRequest,
-        ControlResponse, ControlResponseStatus, ControlTarget, RackIdentity, SlotIdentity,
+        ControlResponse, ControlResponseStatus, ControlTarget, RackIdentity,
     },
     payload::{
         Bypass, ChainTarget, ControlPayloadCodec, EditorGeometry, EditorPosition,
-        EditorPreviewDescriptor, EditorPreviewRequest, HealthReport, ParameterId, ParameterIds,
+        EditorPreviewDescriptor, EditorPreviewRequest, ParameterId, ParameterIds,
         ParameterMetadata, ParameterValues, ParameterWrite,
-        PluginSlotConfiguration as WirePluginSlotConfiguration, RackTopology, RestartReport,
-        SlotOrder, StateChunkRequest, StateChunkWrite, StateRestore, StateTransferDescriptor,
-        StateTransferId, StateTransferLengths,
+        PluginSlotConfiguration as WirePluginSlotConfiguration, RackTopology, SlotOrder,
+        StateChunkRequest, StateChunkWrite, StateTransferDescriptor, StateTransferId,
+        StateTransferLengths,
     },
 };
 use sp_shared_memory::{
-    BLOCK_SLOT_COUNT, BlockRequest, BlockSlot, BlockTicket, MAX_PLUGINS_PER_RACK,
-    ParameterFeedbackBank, ProtocolError, ProtocolHeader, SharedBank, SlotState,
+    BLOCK_SLOT_COUNT, BlockSlot, BlockTicket, MAX_PLUGINS_PER_RACK, ParameterFeedbackBank,
+    ProtocolError, ProtocolHeader, SharedBank, SlotState,
 };
 use sp_shared_memory_os::{MonotonicClock, SharedMemoryRegion};
 use sp_vst3::{Vst3BundlePath, adapter::Vst3ClassSelection};
-#[cfg(feature = "sdk")]
 use std::collections::BTreeMap;
-#[cfg(feature = "sdk")]
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 
-#[cfg(feature = "sdk")]
 use crate::{
-    control_thread::{
-        ControlThread, ProcessingControlEndpoint, ProcessingControlHandler, control_mailbox,
-    },
+    control_thread::{ControlThread, ProcessingControlEndpoint, control_mailbox},
     segment_chain::SegmentChain,
     state_transfer::StateTransfers,
     worker_runtime::{
@@ -64,49 +55,31 @@ use crate::{
     },
 };
 
-#[cfg(feature = "sdk")]
 use sp_vst3::{
     adapter::{
-        BoundedMidiEvents, BoundedOutputChanges, BoundedParameterChanges, MAX_RACK_MIDI_EVENTS,
+        BoundedMidiEvents, BoundedParameterChanges, MAX_RACK_MIDI_EVENTS,
         MAX_RACK_PARAMETER_CHANGES, MainBusLayout, MidiMessage, PlanarAudioInput,
-        PlanarAudioOutput, PluginProcessBlock, ProcessingFormat, RackPluginAdapter,
-        TimedMidiMessage, TimedParameterChange, Vst3StateStreams,
+        PlanarAudioOutput, PluginProcessBlock, ProcessingFormat, TimedMidiMessage,
+        TimedParameterChange, Vst3StateStreams,
     },
     sdk::HostSdkRackAdapter,
 };
 
-#[cfg(all(feature = "sdk", any(target_os = "linux", windows)))]
+#[cfg(any(target_os = "linux", windows))]
 use sp_vst3::EditorWindowIdentity;
-#[cfg(all(feature = "sdk", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use sp_vst3::editor_window::MacOsEditorWindow as EditorWindow;
-#[cfg(feature = "sdk")]
-use sp_vst3::sdk::SdkPlugin;
-#[cfg(all(feature = "sdk", windows))]
+#[cfg(windows)]
 use sp_vst3::win32_editor_window::Win32EditorWindow as EditorWindow;
-#[cfg(all(feature = "sdk", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use sp_vst3::x11_editor_window::X11EditorWindow as EditorWindow;
 
 const WORKER_ID_OPTION: &str = "--worker-id";
 const BUNDLE_OPTION: &str = "--bundle";
-/// Fixed readiness record emitted only after the initial shared-memory heartbeat publication.
-const WORKER_READY_LINE: &str = "ready";
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Standalone one-bank worker used by `cargo xtask host-checker`.
-///
-/// It serves timed block requests from one shared-memory bank and has no control socket.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct StandaloneWorkerConfiguration {
-    bank_name: String,
-    worker_id: u32,
-    /// Optional VST3 bundle. When set (and `sdk` is enabled), blocks are processed
-    /// through the plug-in instead of a pass-through copy.
-    bundle: Option<Vst3BundlePath>,
-}
-
-/// Production worker configuration. Unlike standalone mode, this is entered only by the
-/// explicit `--worker` selector and always has a concrete VST3 class. Its control channel is
-/// its stdin and stdout.
+/// Worker configuration. It always has a concrete VST3 class, and its control channel is its
+/// stdin and stdout.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ProductionWorkerConfiguration {
     bank_name: String,
@@ -118,12 +91,6 @@ struct ProductionWorkerConfiguration {
     /// The session rate. Plug-ins are set up for it, and a different rate needs a new worker.
     sample_rate: u32,
     selection: Vst3ClassSelection,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum WorkerStartup {
-    Standalone(StandaloneWorkerConfiguration),
-    Production(ProductionWorkerConfiguration),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -166,39 +133,15 @@ impl HeartbeatPublisher {
 fn main() {
     #[cfg(windows)]
     vm_threads::confine();
-    let startup = match parse_worker_startup(std::env::args().skip(1)) {
-        Ok(startup) => startup,
-        Err(error) => exit_with_error(&error),
-    };
-    let Some(startup) = startup else {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.is_empty() {
         println!(
             "usage: sp-plugin-worker --worker --bank <shared-memory-bank> --worker-id <id> --rack-index <0..63> --rack-generation <generation> --bank-index <0..1> --bank-generation <generation> --sample-rate <48000|96000> --bundle <path> --class-id <id>\n(control requests on stdin, responses on stdout)"
         );
         return;
-    };
-    let result = match startup {
-        WorkerStartup::Standalone(configuration) => run_standalone_worker(&configuration),
-        WorkerStartup::Production(configuration) => run_production_worker(configuration),
-    };
-    if let Err(error) = result {
-        exit_with_error(&error);
     }
-}
-
-fn parse_worker_startup<I, S>(arguments: I) -> Result<Option<WorkerStartup>, String>
-where
-    I: IntoIterator<Item = S>,
-    S: Into<String>,
-{
-    let arguments: Vec<String> = arguments.into_iter().map(Into::into).collect();
-    match arguments.first().map(String::as_str) {
-        None => Ok(None),
-        Some("--worker") => parse_production_worker_arguments(&arguments[1..])
-            .map(WorkerStartup::Production)
-            .map(Some),
-        Some(_) => parse_standalone_arguments(&arguments)
-            .map(WorkerStartup::Standalone)
-            .map(Some),
+    if let Err(error) = parse_worker_arguments(&arguments).and_then(run_production_worker) {
+        exit_with_error(&error);
     }
 }
 
@@ -207,52 +150,17 @@ fn exit_with_error(error: &str) -> ! {
     std::process::exit(1);
 }
 
-fn parse_standalone_arguments(
-    arguments: &[String],
-) -> Result<StandaloneWorkerConfiguration, String> {
-    if !arguments.len().is_multiple_of(2) {
-        return Err("standalone worker options must be option/value pairs".to_owned());
-    }
-    let mut bank_name = None;
-    let mut worker_id = None;
-    let mut bundle = None;
-    for pair in arguments.chunks_exact(2) {
-        let option = &pair[0];
-        let value = &pair[1];
-        let duplicate = || format!("duplicate standalone worker option `{option}`");
-        match option.as_str() {
-            "--bank" => {
-                if bank_name.replace(value.clone()).is_some() || value.is_empty() {
-                    return Err(duplicate());
-                }
-            }
-            WORKER_ID_OPTION => {
-                if worker_id.replace(parse_worker_id(value)?).is_some() {
-                    return Err(duplicate());
-                }
-            }
-            BUNDLE_OPTION => {
-                if bundle.replace(Vst3BundlePath::new(value.clone())).is_some() {
-                    return Err(duplicate());
-                }
-            }
-            _ => return Err(format!("unknown argument `{option}`")),
-        }
-    }
-    Ok(StandaloneWorkerConfiguration {
-        bank_name: bank_name.ok_or("standalone worker requires --bank")?,
-        worker_id: worker_id.ok_or_else(|| format!("missing required `{WORKER_ID_OPTION}`"))?,
-        bundle,
-    })
-}
-
 #[allow(
     clippy::too_many_lines,
     reason = "flat option/value parsing reads clearest as one sequence"
 )]
-fn parse_production_worker_arguments(
-    arguments: &[String],
-) -> Result<ProductionWorkerConfiguration, String> {
+fn parse_worker_arguments(arguments: &[String]) -> Result<ProductionWorkerConfiguration, String> {
+    let Some(("--worker", arguments)) = arguments
+        .split_first()
+        .map(|(first, rest)| (first.as_str(), rest))
+    else {
+        return Err("the first argument must be --worker".to_owned());
+    };
     if !arguments.len().is_multiple_of(2) {
         return Err("production worker options must be option/value pairs".to_owned());
     }
@@ -378,217 +286,6 @@ fn parse_worker_id(value: &str) -> Result<u32, String> {
     Ok(worker_id)
 }
 
-fn run_standalone_worker(configuration: &StandaloneWorkerConfiguration) -> Result<(), String> {
-    let clock = MonotonicClock::new().map_err(|error| error.to_string())?;
-    let mut heartbeat = HeartbeatPublisher::new(clock);
-    let mut region =
-        SharedMemoryRegion::open(&configuration.bank_name).map_err(|error| error.to_string())?;
-    let mut plugin = load_optional_plugin(configuration)?;
-    heartbeat.publish_now(&region.bank().header)?;
-    publish_readiness(io::stdout().lock())?;
-    let shutdown_requested = spawn_host_shutdown_watchdog();
-
-    while !shutdown_requested.load(Ordering::Acquire) {
-        heartbeat.publish_if_due(&region.bank().header)?;
-        let mut processed_request = false;
-        for slot_index in 0..BLOCK_SLOT_COUNT {
-            let bank = region.bank_mut();
-            let header = &bank.header;
-            let Some(slot) = bank.slots.get_mut(slot_index) else {
-                continue;
-            };
-            if process_available_request(
-                slot,
-                header,
-                configuration,
-                clock,
-                &mut heartbeat,
-                plugin.as_mut(),
-            )? {
-                processed_request = true;
-            }
-        }
-        if !processed_request {
-            // Standalone mode has no control-socket wakeup, so poll with a CPU relaxation hint
-            // rather than yielding to the general scheduler between requests.
-            std::hint::spin_loop();
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "sdk")]
-fn load_optional_plugin(
-    configuration: &StandaloneWorkerConfiguration,
-) -> Result<Option<SdkPlugin>, String> {
-    let Some(bundle) = configuration.bundle.as_ref() else {
-        return Ok(None);
-    };
-    SdkPlugin::load(bundle).map(Some).map_err(|error| {
-        format!(
-            "could not load VST3 bundle {}: {error}",
-            bundle.as_path().display()
-        )
-    })
-}
-
-#[cfg(not(feature = "sdk"))]
-fn load_optional_plugin(
-    configuration: &StandaloneWorkerConfiguration,
-) -> Result<Option<()>, String> {
-    if configuration.bundle.is_some() {
-        return Err("worker built without the sdk feature cannot honor --bundle".to_owned());
-    }
-    Ok(None)
-}
-
-fn publish_readiness(mut output: impl io::Write) -> Result<(), String> {
-    writeln!(output, "{WORKER_READY_LINE}")
-        .map_err(|error| format!("could not write readiness: {error}"))?;
-    output
-        .flush()
-        .map_err(|error| format!("could not flush readiness: {error}"))
-}
-
-fn spawn_host_shutdown_watchdog() -> Arc<AtomicBool> {
-    let shutdown_requested = Arc::new(AtomicBool::new(false));
-    let watchdog_flag = Arc::clone(&shutdown_requested);
-    thread::spawn(move || {
-        let _ = wait_for_host_shutdown(io::stdin().lock());
-        watchdog_flag.store(true, Ordering::Release);
-    });
-    shutdown_requested
-}
-
-fn wait_for_host_shutdown(mut input: impl io::Read) -> io::Result<()> {
-    let mut command = [0_u8; 1];
-    let _ = input.read(&mut command)?;
-    Ok(())
-}
-
-fn process_available_request(
-    slot: &mut BlockSlot,
-    header: &ProtocolHeader,
-    configuration: &StandaloneWorkerConfiguration,
-    clock: MonotonicClock,
-    heartbeat: &mut HeartbeatPublisher,
-    #[cfg(feature = "sdk")] plugin: Option<&mut SdkPlugin>,
-    #[cfg(not(feature = "sdk"))] plugin: Option<&mut ()>,
-) -> Result<bool, String> {
-    let Some(observed_ticket) = requested_ticket(slot)? else {
-        return Ok(false);
-    };
-    let seen = clock.now_ticks();
-    let published = slot.metadata.request_published_tick.load(Ordering::Acquire);
-    let ticket = match slot.claim_ticket_for_processing_at(
-        configuration.worker_id,
-        observed_ticket,
-        clock.slot_tick(published, seen),
-    ) {
-        Ok(ticket) => ticket,
-        Err(ProtocolError::UnexpectedState | ProtocolError::Owned | ProtocolError::StaleTicket) => {
-            return Ok(false);
-        }
-        Err(error) => return Err(format!("invalid shared-memory request: {error}")),
-    };
-
-    process_slot_audio(slot, plugin)?;
-    slot.publish_completion_at(
-        configuration.worker_id,
-        ticket,
-        clock.slot_tick(published, seen),
-    )
-    .map_err(|error| format!("could not publish completion: {error}"))?;
-    // A completed block is a useful liveness boundary even when its period is shorter than the
-    // ordinary heartbeat interval.
-    heartbeat.publish_now(header)?;
-    Ok(true)
-}
-
-#[cfg(feature = "sdk")]
-fn process_slot_audio(slot: &mut BlockSlot, plugin: Option<&mut SdkPlugin>) -> Result<(), String> {
-    if let Some(plugin) = plugin {
-        process_with_plugin(slot, plugin)
-            .map_err(|error| format!("could not process VST3 audio: {error}"))
-    } else {
-        copy_bounded_audio(slot)
-            .map_err(|error| format!("could not copy bounded no-op audio: {error}"))
-    }
-}
-
-#[cfg(not(feature = "sdk"))]
-fn process_slot_audio(slot: &mut BlockSlot, _plugin: Option<&mut ()>) -> Result<(), String> {
-    copy_bounded_audio(slot).map_err(|error| format!("could not copy bounded no-op audio: {error}"))
-}
-
-#[cfg(feature = "sdk")]
-fn process_with_plugin(slot: &mut BlockSlot, plugin: &mut SdkPlugin) -> Result<(), String> {
-    let request = BlockRequest {
-        frame_count: slot.metadata.frame_count,
-        input_channel_count: slot.metadata.input_channel_count,
-        output_channel_count: slot.metadata.output_channel_count,
-        midi_event_count: slot.metadata.midi_event_count,
-        event_count: slot.metadata.event_count,
-        flags: slot.metadata.flags,
-        sidechain_slots: slot.metadata.sidechain_slots,
-    };
-    if !request.is_valid() {
-        return Err(ProtocolError::InvalidRequest.to_string());
-    }
-    let frame_count = usize::try_from(request.frame_count)
-        .map_err(|_| ProtocolError::InvalidRequest.to_string())?;
-    let input_channel_count = usize::try_from(request.input_channel_count)
-        .map_err(|_| ProtocolError::InvalidRequest.to_string())?;
-    let output_channel_count = usize::try_from(request.output_channel_count)
-        .map_err(|_| ProtocolError::InvalidRequest.to_string())?;
-
-    // Disjoint field borrows keep this path allocation-free for mono/stereo.
-    let input_audio = &slot.input_audio;
-    let output_audio = &mut slot.output_audio;
-    match (input_channel_count, output_channel_count) {
-        (1, 1) => {
-            let input: [&[f32]; 1] = [&input_audio[0][..frame_count]];
-            let mut output: [&mut [f32]; 1] = [&mut output_audio[0][..frame_count]];
-            plugin
-                .process_planar(&input, &mut output, frame_count)
-                .map_err(|error| error.to_string())?;
-        }
-        (1, 2) => {
-            let input: [&[f32]; 1] = [&input_audio[0][..frame_count]];
-            let (left, right) = output_audio.split_at_mut(1);
-            let mut output: [&mut [f32]; 2] =
-                [&mut left[0][..frame_count], &mut right[0][..frame_count]];
-            plugin
-                .process_planar(&input, &mut output, frame_count)
-                .map_err(|error| error.to_string())?;
-        }
-        (2, 1) => {
-            let input: [&[f32]; 2] = [
-                &input_audio[0][..frame_count],
-                &input_audio[1][..frame_count],
-            ];
-            let mut output: [&mut [f32]; 1] = [&mut output_audio[0][..frame_count]];
-            plugin
-                .process_planar(&input, &mut output, frame_count)
-                .map_err(|error| error.to_string())?;
-        }
-        (2, 2) => {
-            let input: [&[f32]; 2] = [
-                &input_audio[0][..frame_count],
-                &input_audio[1][..frame_count],
-            ];
-            let (left, right) = output_audio.split_at_mut(1);
-            let mut output: [&mut [f32]; 2] =
-                [&mut left[0][..frame_count], &mut right[0][..frame_count]];
-            plugin
-                .process_planar(&input, &mut output, frame_count)
-                .map_err(|error| error.to_string())?;
-        }
-        _ => return Err(ProtocolError::InvalidRequest.to_string()),
-    }
-    Ok(())
-}
-
 fn requested_ticket(slot: &BlockSlot) -> Result<Option<BlockTicket>, String> {
     match slot.metadata.state() {
         Ok(SlotState::Requested) => {
@@ -609,74 +306,30 @@ fn requested_ticket(slot: &BlockSlot) -> Result<Option<BlockTicket>, String> {
     }
 }
 
-fn copy_bounded_audio(slot: &mut BlockSlot) -> Result<(), ProtocolError> {
-    let request = BlockRequest {
-        frame_count: slot.metadata.frame_count,
-        input_channel_count: slot.metadata.input_channel_count,
-        output_channel_count: slot.metadata.output_channel_count,
-        midi_event_count: slot.metadata.midi_event_count,
-        event_count: slot.metadata.event_count,
-        flags: slot.metadata.flags,
-        sidechain_slots: slot.metadata.sidechain_slots,
-    };
-    if !request.is_valid() {
-        return Err(ProtocolError::InvalidRequest);
-    }
-
-    let frame_count =
-        usize::try_from(request.frame_count).map_err(|_| ProtocolError::InvalidRequest)?;
-    let input_channel_count =
-        usize::try_from(request.input_channel_count).map_err(|_| ProtocolError::InvalidRequest)?;
-    let output_channel_count =
-        usize::try_from(request.output_channel_count).map_err(|_| ProtocolError::InvalidRequest)?;
-    let copied_channel_count = cmp::min(input_channel_count, output_channel_count);
-    for channel in 0..copied_channel_count {
-        let input = &slot.input_audio[channel][..frame_count];
-        slot.output_audio[channel][..frame_count].copy_from_slice(input);
-    }
-    for channel in copied_channel_count..output_channel_count {
-        slot.output_audio[channel][..frame_count].fill(0.0);
-    }
-    Ok(())
-}
-
 const fn heartbeat_due(last_tick: u64, now_tick: u64, interval_ticks: u64) -> bool {
     last_tick == 0 || now_tick.saturating_sub(last_tick) >= interval_ticks
 }
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
-#[cfg(feature = "sdk")]
 const EDITOR_POLL_INTERVAL: Duration = Duration::from_millis(8);
-#[cfg(feature = "sdk")]
 const EDITOR_RUN_LOOP_INTERVAL: Duration = Duration::from_millis(2);
 /// `AppKit` removes a closed window only on a later run-loop pass, so events keep pumping this
 /// long after an editor closes, even when no other editor is open.
-#[cfg(all(feature = "sdk", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 const EDITOR_CLOSE_PUMP: Duration = Duration::from_millis(500);
 /// An editor is pictured this long after it opens or a parameter changes, once it has painted.
-#[cfg(all(
-    feature = "sdk",
-    any(target_os = "macos", target_os = "linux", windows)
-))]
 const EDITOR_PREVIEW_SETTLE: Duration = Duration::from_millis(500);
 /// While parameters keep changing, an open editor is pictured at most this often.
-#[cfg(all(
-    feature = "sdk",
-    any(target_os = "macos", target_os = "linux", windows)
-))]
 const EDITOR_PREVIEW_INTERVAL: Duration = Duration::from_secs(2);
 /// A loading thread without a loop pass for this long is held by plug-in code, such as a modal
 /// dialog or menu. Picture polls are refused then instead of waiting past the host's deadline.
-#[cfg(feature = "sdk")]
 const EDITOR_THREAD_STALL: Duration = Duration::from_millis(250);
 
-#[cfg(feature = "sdk")]
 struct MainThreadRequest {
     runtime: Box<ProductionRuntime>,
     request: ControlRequest,
 }
 
-#[cfg(feature = "sdk")]
 struct MainThreadResponse {
     runtime: Box<ProductionRuntime>,
     response: ControlResponse,
@@ -685,7 +338,6 @@ struct MainThreadResponse {
 /// A chain change the loading thread prepares and the processing thread applies between
 /// blocks. Plug-in loading, activation, editor windows, and teardown stay off the processing
 /// thread, so the rest of the chain keeps its deadline.
-#[cfg(feature = "sdk")]
 enum ChainEdit {
     /// An activated plug-in for an empty slot. It warms up before it is heard.
     Insert(Box<InsertedPlugin>),
@@ -694,7 +346,6 @@ enum ChainEdit {
     Reorder([usize; MAX_PLUGINS_PER_RACK]),
 }
 
-#[cfg(feature = "sdk")]
 struct InsertedPlugin {
     configuration: WirePluginSlotConfiguration,
     facade: Vst3Facade,
@@ -702,13 +353,11 @@ struct InsertedPlugin {
 
 /// The requests that the loading thread serves without the runtime (editors, live reads, chain
 /// edits), and that thread: a new request, or a main-thread task, wakes it from its idle wait.
-#[cfg(feature = "sdk")]
 struct LoadingQueue {
     requests: SyncSender<ControlRequest>,
     thread: thread::Thread,
 }
 
-#[cfg(feature = "sdk")]
 enum LoadingReply {
     /// The loading thread answered the request itself.
     Response(ControlResponse),
@@ -721,10 +370,8 @@ enum LoadingReply {
 
 /// Live captures use the upper half of the transfer ID space, so chunk and release requests
 /// can be routed to the loading thread without consulting the processing thread's state.
-#[cfg(feature = "sdk")]
 const LIVE_CAPTURE_TRANSFER_BASE: u64 = 1 << 63;
 
-#[cfg(feature = "sdk")]
 struct EditorHost {
     // Loading-thread captures run beside the DSP instead of taking the runtime away from it.
     state_transfers: StateTransfers,
@@ -732,18 +379,14 @@ struct EditorHost {
     feedback_loss_counts: BTreeMap<usize, u64>,
     container_loss_counts: BTreeMap<usize, u64>,
     editors: BTreeMap<usize, sp_vst3::sdk::SdkEditorHandle>,
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     windows: BTreeMap<usize, OpenEditor>,
     /// Newest editor picture per slot. It outlives the window, so the host can still fetch the
     /// picture taken as the editor closed.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     previews: BTreeMap<usize, EditorPreview>,
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     last_preview_sequence: u64,
     /// Session rate for plug-ins this thread loads into the chain.
     sample_rate: u32,
     /// Rack index the window streamer reads from each editor window.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     rack_index: u8,
     /// Keeps the event pump running until a closed window has left the screen.
     #[cfg(target_os = "macos")]
@@ -757,10 +400,6 @@ struct EditorHost {
 }
 
 /// An open editor window and when it is next pictured.
-#[cfg(all(
-    feature = "sdk",
-    any(target_os = "macos", target_os = "linux", windows)
-))]
 struct OpenEditor {
     window: EditorWindow,
     /// When to picture the editor next; `None` until a parameter changes.
@@ -768,10 +407,6 @@ struct OpenEditor {
     pictured_at: Option<Instant>,
 }
 
-#[cfg(all(
-    feature = "sdk",
-    any(target_os = "macos", target_os = "linux", windows)
-))]
 impl OpenEditor {
     /// Schedules a picture once the editor has repainted, and no sooner than
     /// [`EDITOR_PREVIEW_INTERVAL`] after the last one.
@@ -786,25 +421,13 @@ impl OpenEditor {
 }
 
 /// A PNG picture of a slot's editor, numbered in capture order across the worker.
-#[cfg(all(
-    feature = "sdk",
-    any(target_os = "macos", target_os = "linux", windows)
-))]
 struct EditorPreview {
     sequence: u64,
     captured_at_unix_ms: u64,
     png: Vec<u8>,
 }
 
-#[cfg(feature = "sdk")]
 impl EditorHost {
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "linux", windows)),
-        expect(
-            unused_variables,
-            reason = "only platforms with editor windows label them with their rack"
-        )
-    )]
     fn new(rack_index: u8, sample_rate: u32) -> Self {
         #[cfg(target_os = "macos")]
         let stream = std::env::var_os(sp_window_stream::EDITOR_STREAM_ENV).and_then(|socket| {
@@ -825,14 +448,10 @@ impl EditorHost {
             feedback_loss_counts: BTreeMap::new(),
             container_loss_counts: BTreeMap::new(),
             editors: BTreeMap::new(),
-            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             windows: BTreeMap::new(),
-            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             previews: BTreeMap::new(),
-            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             last_preview_sequence: 0,
             sample_rate,
-            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             rack_index,
             #[cfg(target_os = "macos")]
             pump_until: None,
@@ -869,17 +488,8 @@ impl EditorHost {
             let result = self.handle_live_read(request);
             return ProductionRuntime::response(request, result);
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-        {
-            return ProductionRuntime::unsupported(
-                request,
-                "native editors require macOS or Linux",
-            );
-        }
-
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        {
-            let result = match request.operation() {
+        let result =
+            match request.operation() {
                 ControlOperation::OpenNativeEditor => ProductionRuntime::slot_index(request)
                     .and_then(|slot| self.open_editor(slot, request.payload())),
                 ControlOperation::CloseNativeEditor => ProductionRuntime::slot_index(request)
@@ -933,14 +543,12 @@ impl EditorHost {
                     .and_then(|slot| self.describe_preview(slot, request.payload())),
                 _ => Err("request is not a native-editor operation".to_owned()),
             };
-            ProductionRuntime::response(request, result)
-        }
+        ProductionRuntime::response(request, result)
     }
 
     /// Shows and focuses an editor window, unless the app shows editors only through the stream
     /// (macOS, [`sp_window_stream::EDITOR_HIDDEN_ENV`]): then the window stays ordered out and the
     /// worker takes no focus.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[cfg_attr(
         not(target_os = "macos"),
         expect(
@@ -958,7 +566,6 @@ impl EditorHost {
 
     /// Opens `slot`'s editor in a new worker-owned window at the requested position, or
     /// focuses the window that is already open.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn open_editor(&mut self, slot: usize, payload: &[u8]) -> Result<Vec<u8>, String> {
         if let Some(open) = self.windows.get(&slot) {
             self.present(&open.window);
@@ -1041,7 +648,6 @@ impl EditorHost {
             }
             ControlOperation::UnloadSlot => {
                 let slot = ProductionRuntime::slot_index(request)?;
-                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 if self.windows.contains_key(&slot) {
                     self.close_editor(slot)?;
                 }
@@ -1057,7 +663,6 @@ impl EditorHost {
                 permute_slot_keys(&mut self.editors, &from);
                 permute_slot_keys(&mut self.feedback_loss_counts, &from);
                 permute_slot_keys(&mut self.container_loss_counts, &from);
-                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 {
                     permute_slot_keys(&mut self.windows, &from);
                     permute_slot_keys(&mut self.previews, &from);
@@ -1078,7 +683,6 @@ impl EditorHost {
         self.editors.remove(&slot);
         self.feedback_loss_counts.remove(&slot);
         self.container_loss_counts.remove(&slot);
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         self.previews.remove(&slot);
     }
 
@@ -1192,7 +796,6 @@ impl EditorHost {
     /// Describes `slot`'s newest picture and stages its PNG as a live-capture transfer when the
     /// host's known sequence differs. It answers from stored pictures and never pictures the
     /// editor itself.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn describe_preview(&mut self, slot: usize, payload: &[u8]) -> Result<Vec<u8>, String> {
         let known = EditorPreviewRequest::decode(payload)
             .map_err(|error| error.to_string())?
@@ -1230,7 +833,6 @@ impl EditorHost {
     }
 
     /// Pictures `slot`'s open editor and keeps the picture as the slot's newest preview.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn capture_preview(&mut self, slot: usize) {
         let Some(open) = self.windows.get_mut(&slot) else {
             return;
@@ -1259,9 +861,7 @@ impl EditorHost {
     }
 
     /// Pictures the editor one last time, then detaches its view and closes its window.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn close_editor(&mut self, slot: usize) -> Result<(), String> {
-        self.log_service_stats("editor-close");
         self.capture_preview(slot);
         let window = &self
             .windows
@@ -1406,29 +1006,6 @@ impl EditorHost {
         sp_vst3::win32_editor_window::pump_messages();
         thread::park_timeout(EDITOR_RUN_LOOP_INTERVAL);
     }
-
-    fn log_service_stats(&self, reason: &str) {
-        use std::io::Write as _;
-
-        let Some(path) = std::env::var_os("SUPERPOSITION_EDITOR_DIAGNOSTICS") else {
-            return;
-        };
-        let Ok(mut output) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        else {
-            return;
-        };
-        for (slot, service) in &self.services {
-            let _ = writeln!(
-                output,
-                "visualization: slot={} reason={reason} stats={:?}",
-                slot + 1,
-                service.stats()
-            );
-        }
-    }
 }
 
 #[allow(
@@ -1437,314 +1014,295 @@ impl EditorHost {
     reason = "one-shot startup sequence that owns its configuration for thread handoff"
 )]
 fn run_production_worker(configuration: ProductionWorkerConfiguration) -> Result<(), String> {
-    #[cfg(feature = "sdk")]
+    if !sp_shared_memory_os::request_wake_supported() {
+        return Err(if cfg!(windows) {
+            "a Windows worker runs only under Wine with sp_wine_bridge on WINEDLLPATH"
+        } else {
+            "live plug-in workers require macOS 14.4 or later"
+        }
+        .to_owned());
+    }
+    // Before any plug-in loads, so plug-in output never reaches the control channel.
+    let (requests, responses) = control_stdio::take()
+        .map_err(|error| format!("could not take the control channel: {error}"))?;
+    let target = ControlTarget::new(
+        RackIdentity::new(configuration.rack_index, configuration.rack_generation)
+            .map_err(|error| error.to_string())?,
+        BankIdentity::new(configuration.bank_index, configuration.bank_generation)
+            .map_err(|error| error.to_string())?,
+    );
+    let region =
+        SharedMemoryRegion::open(&configuration.bank_name).map_err(|error| error.to_string())?;
+    if region.generation() != configuration.bank_generation {
+        return Err(format!(
+            "worker bank generation {} does not match mapped bank generation {}",
+            configuration.bank_generation,
+            region.generation()
+        ));
+    }
+    let clock = MonotonicClock::new().map_err(|error| error.to_string())?;
+    let mut heartbeat = HeartbeatPublisher::new(clock);
+    // Without a display the worker still processes audio; only its editors are unavailable.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DISPLAY").is_some()
+        && let Err(error) = sp_vst3::x11_editor_window::prepare_display()
     {
-        if !sp_shared_memory_os::request_wake_supported() {
-            return Err(if cfg!(windows) {
-                "a Windows worker runs only under Wine with sp_wine_bridge on WINEDLLPATH"
-            } else {
-                "live plug-in workers require macOS 14.4 or later"
-            }
-            .to_owned());
-        }
-        // Before any plug-in loads, so plug-in output never reaches the control channel.
-        let (requests, responses) = control_stdio::take()
-            .map_err(|error| format!("could not take the control channel: {error}"))?;
-        let target = ControlTarget::new(
-            RackIdentity::new(configuration.rack_index, configuration.rack_generation)
-                .map_err(|error| error.to_string())?,
-            BankIdentity::new(configuration.bank_index, configuration.bank_generation)
-                .map_err(|error| error.to_string())?,
-        );
-        let region = SharedMemoryRegion::open(&configuration.bank_name)
+        eprintln!("sp-plugin-worker: {error}");
+    }
+    #[cfg(windows)]
+    if let Err(error) = sp_vst3::win32_editor_window::prepare_thread() {
+        eprintln!("sp-plugin-worker: {error}");
+    }
+    // The initial plug-in has no sidechain. A rebuild that asks for one reloads it.
+    let facade = Vst3Facade::load(&configuration.selection, false, configuration.sample_rate)?;
+    let initial_plugin = WirePluginSlotConfiguration {
+        slot: 0,
+        input_channels: facade.layout.input_channels,
+        output_channels: facade.layout.output_channels,
+        event_input_active: facade.layout.event_input_active,
+        sidechain_active: false,
+        bundle_path: configuration
+            .selection
+            .bundle
+            .as_path()
+            .display()
+            .to_string(),
+        class_id: Some(configuration.selection.class_id.clone()),
+    };
+    let mut runtime = Box::new(ProductionRuntime::new(
+        configuration.worker_id,
+        configuration.sample_rate,
+        facade,
+        initial_plugin,
+    )?);
+    heartbeat.publish_now(&region.bank().header)?;
+    let (mut pipe_endpoint, processing_endpoint) = control_mailbox();
+    pipe_endpoint
+        .set_request_wake(&configuration.bank_name)
+        .map_err(|error| error.to_string())?;
+    let control_thread =
+        ControlThread::spawn(requests, responses, target, pipe_endpoint, CONTROL_TIMEOUT)
             .map_err(|error| error.to_string())?;
-        if region.generation() != configuration.bank_generation {
-            return Err(format!(
-                "worker bank generation {} does not match mapped bank generation {}",
-                configuration.bank_generation,
-                region.generation()
-            ));
-        }
-        let clock = MonotonicClock::new().map_err(|error| error.to_string())?;
-        let mut heartbeat = HeartbeatPublisher::new(clock);
-        // Without a display the worker still processes audio; only its editors are unavailable.
-        #[cfg(target_os = "linux")]
-        if std::env::var_os("DISPLAY").is_some()
-            && let Err(error) = sp_vst3::x11_editor_window::prepare_display()
-        {
-            eprintln!("sp-plugin-worker: {error}");
-        }
-        #[cfg(windows)]
-        if let Err(error) = sp_vst3::win32_editor_window::prepare_thread() {
-            eprintln!("sp-plugin-worker: {error}");
-        }
-        // The initial plug-in has no sidechain. A rebuild that asks for one reloads it.
-        let facade = Vst3Facade::load(&configuration.selection, false, configuration.sample_rate)?;
-        let initial_plugin = WirePluginSlotConfiguration {
-            slot: 0,
-            input_channels: facade.layout.input_channels,
-            output_channels: facade.layout.output_channels,
-            event_input_active: facade.layout.event_input_active,
-            sidechain_active: false,
-            bundle_path: configuration
-                .selection
-                .bundle
-                .as_path()
-                .display()
-                .to_string(),
-            class_id: Some(configuration.selection.class_id.clone()),
-        };
-        let mut runtime = Box::new(ProductionRuntime::new(
-            configuration.worker_id,
-            configuration.sample_rate,
-            facade,
-            initial_plugin,
-        )?);
-        heartbeat.publish_now(&region.bank().header)?;
-        let (mut pipe_endpoint, processing_endpoint) = control_mailbox();
-        pipe_endpoint
-            .set_request_wake(&configuration.bank_name)
-            .map_err(|error| error.to_string())?;
-        let control_thread =
-            ControlThread::spawn(requests, responses, target, pipe_endpoint, CONTROL_TIMEOUT)
-                .map_err(|error| error.to_string())?;
-        // Product workers stop on the authenticated control shutdown request, or when the host
-        // closes the control channel.
-        let shutdown_requested = Arc::new(AtomicBool::new(false));
-        runtime.shutdown_requested = Arc::clone(&shutdown_requested);
-        let loading_pass = Arc::clone(&runtime.loading_pass);
-        let processing_shutdown = Arc::clone(&shutdown_requested);
-        let (main_request_tx, main_request_rx) = sync_channel(1);
-        let (main_response_tx, main_response_rx) = sync_channel(1);
-        let (editor_request_tx, editor_request_rx) = sync_channel(1);
-        let (editor_response_tx, editor_response_rx) = sync_channel(1);
-        // Plug-ins removed from the chain return here for teardown on the loading thread.
-        let (retired_tx, retired_rx) = sync_channel::<Vst3Facade>(MAX_PLUGINS_PER_RACK);
-        let mut editor_host = EditorHost::new(configuration.rack_index, configuration.sample_rate);
-        editor_host.register_services(&runtime.rack);
-        // This second mapping belongs to the loading/main thread. The processing thread keeps
-        // its own mapping, and neither audio blocks nor control RPCs carry editor feedback.
-        let feedback_region = SharedMemoryRegion::open(&configuration.bank_name)
-            .map_err(|error| format!("could not open parameter feedback mapping: {error}"))?;
-        feedback_region
-            .bank()
-            .feedback
-            .reset_slot(0)
-            .ok_or("could not initialize first parameter feedback slot")?;
-        publish_worker_telemetry(region.bank(), &mut runtime);
-        let sample_rate = configuration.sample_rate;
-        let loading_thread = thread::current();
-        let processing = thread::Builder::new()
-            .name(sp_protocol::WORKER_PROCESSING_THREAD.to_owned())
-            .spawn(move || {
-                let mut runtime = Some(runtime);
-                let result = run_production_processing_thread(
-                    region,
-                    sample_rate,
-                    clock,
-                    heartbeat,
-                    &mut runtime,
-                    processing_endpoint,
-                    main_request_tx,
-                    main_response_rx,
-                    LoadingQueue {
-                        requests: editor_request_tx,
-                        thread: loading_thread,
-                    },
-                    editor_response_rx,
-                    &retired_tx,
-                    &processing_shutdown,
-                );
-                processing_shutdown.store(true, Ordering::Release);
-                (result, runtime)
-            })
-            .map_err(|error| format!("could not start worker processing thread: {error}"))?;
+    // Product workers stop on the authenticated control shutdown request, or when the host
+    // closes the control channel.
+    let shutdown_requested = Arc::new(AtomicBool::new(false));
+    runtime.shutdown_requested = Arc::clone(&shutdown_requested);
+    let loading_pass = Arc::clone(&runtime.loading_pass);
+    let processing_shutdown = Arc::clone(&shutdown_requested);
+    let (main_request_tx, main_request_rx) = sync_channel(1);
+    let (main_response_tx, main_response_rx) = sync_channel(1);
+    let (editor_request_tx, editor_request_rx) = sync_channel(1);
+    let (editor_response_tx, editor_response_rx) = sync_channel(1);
+    // Plug-ins removed from the chain return here for teardown on the loading thread.
+    let (retired_tx, retired_rx) = sync_channel::<Vst3Facade>(MAX_PLUGINS_PER_RACK);
+    let mut editor_host = EditorHost::new(configuration.rack_index, configuration.sample_rate);
+    editor_host.register_services(&runtime.rack);
+    // This second mapping belongs to the loading/main thread. The processing thread keeps
+    // its own mapping, and neither audio blocks nor control RPCs carry editor feedback.
+    let feedback_region = SharedMemoryRegion::open(&configuration.bank_name)
+        .map_err(|error| format!("could not open parameter feedback mapping: {error}"))?;
+    feedback_region
+        .bank()
+        .feedback
+        .reset_slot(0)
+        .ok_or("could not initialize first parameter feedback slot")?;
+    publish_worker_telemetry(region.bank(), &mut runtime);
+    let sample_rate = configuration.sample_rate;
+    let loading_thread = thread::current();
+    let processing = thread::Builder::new()
+        .name(sp_protocol::WORKER_PROCESSING_THREAD.to_owned())
+        .spawn(move || {
+            let mut runtime = Some(runtime);
+            let result = run_production_processing_thread(
+                region,
+                sample_rate,
+                clock,
+                heartbeat,
+                &mut runtime,
+                processing_endpoint,
+                main_request_tx,
+                main_response_rx,
+                LoadingQueue {
+                    requests: editor_request_tx,
+                    thread: loading_thread,
+                },
+                editor_response_rx,
+                &retired_tx,
+                &processing_shutdown,
+            );
+            processing_shutdown.store(true, Ordering::Release);
+            (result, runtime)
+        })
+        .map_err(|error| format!("could not start worker processing thread: {error}"))?;
 
-        while !shutdown_requested.load(Ordering::Acquire) && !control_thread.is_stopped() {
-            loading_pass.store(clock.now_ticks(), Ordering::Release);
-            // Windows plug-ins post messages to the loading thread even without an editor.
-            #[cfg(windows)]
-            sp_vst3::win32_editor_window::pump_messages();
-            if let Ok(request) = editor_request_rx.try_recv() {
-                let reply = if is_chain_edit(request.operation()) {
-                    match editor_host.prepare_chain_edit(&request, &feedback_region.bank().feedback)
-                    {
-                        Ok(edit) => LoadingReply::Apply { request, edit },
-                        Err(error) => LoadingReply::Response(ProductionRuntime::response(
-                            &request,
-                            Err(error),
-                        )),
+    while !shutdown_requested.load(Ordering::Acquire) && !control_thread.is_stopped() {
+        loading_pass.store(clock.now_ticks(), Ordering::Release);
+        // Windows plug-ins post messages to the loading thread even without an editor.
+        #[cfg(windows)]
+        sp_vst3::win32_editor_window::pump_messages();
+        if let Ok(request) = editor_request_rx.try_recv() {
+            let reply = if is_chain_edit(request.operation()) {
+                match editor_host.prepare_chain_edit(&request, &feedback_region.bank().feedback) {
+                    Ok(edit) => LoadingReply::Apply { request, edit },
+                    Err(error) => {
+                        LoadingReply::Response(ProductionRuntime::response(&request, Err(error)))
                     }
-                } else {
-                    LoadingReply::Response(editor_host.handle_editor_request(&request))
-                };
-                if editor_response_tx.send(reply).is_err() {
-                    break;
-                }
-                // The processing thread forwards the reply. Wake it, so the reply does not wait
-                // for the next audio block or for the end of an idle wait.
-                let _ = feedback_region.notify_request();
-            }
-            let mut removed = false;
-            while let Ok(mut facade) = retired_rx.try_recv() {
-                if let Err(error) = facade.set_active(false) {
-                    eprintln!("sp-plugin-worker: could not deactivate removed plug-in: {error}");
-                }
-                removed = true;
-            }
-            // Teardown can outlast the close pump that removes the plug-in's editor window.
-            #[cfg(target_os = "macos")]
-            if removed {
-                editor_host.pump_until = Some(Instant::now() + EDITOR_CLOSE_PUMP);
-            }
-            #[cfg(not(target_os = "macos"))]
-            let _ = removed;
-            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-            let pumping = editor_host.needs_event_pump();
-            #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-            let pumping = false;
-            let next_request = if pumping {
-                match main_request_rx.try_recv() {
-                    Ok(task) => Some(task),
-                    Err(TryRecvError::Empty) => None,
-                    Err(TryRecvError::Disconnected) => break,
                 }
             } else {
-                // The processing thread wakes this wait for a main-thread task and for a request
-                // of the loading queue, so neither waits for the timeout.
-                match main_request_rx.try_recv() {
-                    Ok(task) => Some(task),
-                    Err(TryRecvError::Empty) => {
-                        thread::park_timeout(EDITOR_POLL_INTERVAL);
-                        main_request_rx.try_recv().ok()
-                    }
-                    Err(TryRecvError::Disconnected) => break,
-                }
+                LoadingReply::Response(editor_host.handle_editor_request(&request))
             };
-            if let Some(mut task) = next_request {
-                let operation = task.request.operation();
-                let response = task
-                    .runtime
-                    .handle_main_thread_control(task.request, &mut editor_host);
-                if response.status() == ControlResponseStatus::Ok
-                    && operation == ControlOperation::RebuildRack
-                {
-                    for slot in 0..MAX_PLUGINS_PER_RACK {
-                        let _ = feedback_region.bank().feedback.reset_slot(slot);
-                    }
-                    editor_host.feedback_loss_counts.clear();
-                    editor_host.container_loss_counts.clear();
-                    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-                    editor_host.previews.clear();
-                }
-                editor_host.register_services(&task.runtime.rack);
-                if main_response_tx
-                    .send(MainThreadResponse {
-                        runtime: task.runtime,
-                        response,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
+            if editor_response_tx.send(reply).is_err() {
+                break;
             }
-            for (&slot, service) in &editor_host.services {
-                let _ = service.pump_foreground();
-                let values = service.take_parameter_values(128);
-                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-                if !values.is_empty()
-                    && let Some(open) = editor_host.windows.get_mut(&slot)
-                {
-                    open.parameter_changed(Instant::now());
+            // The processing thread forwards the reply. Wake it, so the reply does not wait
+            // for the next audio block or for the end of an idle wait.
+            let _ = feedback_region.notify_request();
+        }
+        let mut removed = false;
+        while let Ok(mut facade) = retired_rx.try_recv() {
+            if let Err(error) = facade.set_active(false) {
+                eprintln!("sp-plugin-worker: could not deactivate removed plug-in: {error}");
+            }
+            removed = true;
+        }
+        // Teardown can outlast the close pump that removes the plug-in's editor window.
+        #[cfg(target_os = "macos")]
+        if removed {
+            editor_host.pump_until = Some(Instant::now() + EDITOR_CLOSE_PUMP);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = removed;
+        let pumping = editor_host.needs_event_pump();
+        let next_request = if pumping {
+            match main_request_rx.try_recv() {
+                Ok(task) => Some(task),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        } else {
+            // The processing thread wakes this wait for a main-thread task and for a request
+            // of the loading queue, so neither waits for the timeout.
+            match main_request_rx.try_recv() {
+                Ok(task) => Some(task),
+                Err(TryRecvError::Empty) => {
+                    thread::park_timeout(EDITOR_POLL_INTERVAL);
+                    main_request_rx.try_recv().ok()
                 }
-                for (parameter_id, normalized) in values {
-                    let _ = feedback_region
-                        .bank()
-                        .feedback
-                        .publish(slot, parameter_id, normalized);
+                Err(TryRecvError::Disconnected) => break,
+            }
+        };
+        if let Some(mut task) = next_request {
+            let operation = task.request.operation();
+            let response = task
+                .runtime
+                .handle_main_thread_control(&task.request, &mut editor_host);
+            if response.status() == ControlResponseStatus::Ok
+                && operation == ControlOperation::RebuildRack
+            {
+                for slot in 0..MAX_PLUGINS_PER_RACK {
+                    let _ = feedback_region.bank().feedback.reset_slot(slot);
                 }
-                let lost = service.parameter_feedback_loss_count();
-                let previous = editor_host.feedback_loss_counts.entry(slot).or_default();
-                let feedback_delta = lost.saturating_sub(*previous);
-                *previous = lost;
-                let container_lost = service.parameter_container_loss_count();
-                let previous = editor_host.container_loss_counts.entry(slot).or_default();
-                let container_delta = container_lost.saturating_sub(*previous);
-                *previous = container_lost;
-                feedback_region
+                editor_host.feedback_loss_counts.clear();
+                editor_host.container_loss_counts.clear();
+                editor_host.previews.clear();
+            }
+            editor_host.register_services(&task.runtime.rack);
+            if main_response_tx
+                .send(MainThreadResponse {
+                    runtime: task.runtime,
+                    response,
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+        for (&slot, service) in &editor_host.services {
+            let _ = service.pump_foreground();
+            let values = service.take_parameter_values(128);
+            if !values.is_empty()
+                && let Some(open) = editor_host.windows.get_mut(&slot)
+            {
+                open.parameter_changed(Instant::now());
+            }
+            for (parameter_id, normalized) in values {
+                let _ = feedback_region
                     .bank()
                     .feedback
-                    .report_overflow(slot, feedback_delta.saturating_add(container_delta));
+                    .publish(slot, parameter_id, normalized);
             }
-            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-            {
-                let close_requests: Vec<usize> = editor_host
-                    .windows
-                    .iter()
-                    .filter_map(|(&slot, open)| open.window.take_close_request().then_some(slot))
-                    .collect();
-                for slot in close_requests {
-                    if let Err(error) = editor_host.close_editor(slot) {
-                        eprintln!("sp-plugin-worker: could not close editor: {error}");
-                    }
+            let lost = service.parameter_feedback_loss_count();
+            let previous = editor_host.feedback_loss_counts.entry(slot).or_default();
+            let feedback_delta = lost.saturating_sub(*previous);
+            *previous = lost;
+            let container_lost = service.parameter_container_loss_count();
+            let previous = editor_host.container_loss_counts.entry(slot).or_default();
+            let container_delta = container_lost.saturating_sub(*previous);
+            *previous = container_lost;
+            feedback_region
+                .bank()
+                .feedback
+                .report_overflow(slot, feedback_delta.saturating_add(container_delta));
+        }
+        {
+            let close_requests: Vec<usize> = editor_host
+                .windows
+                .iter()
+                .filter_map(|(&slot, open)| open.window.take_close_request().then_some(slot))
+                .collect();
+            for slot in close_requests {
+                if let Err(error) = editor_host.close_editor(slot) {
+                    eprintln!("sp-plugin-worker: could not close editor: {error}");
                 }
-                for (&slot, open) in &editor_host.windows {
-                    let Some(service) = editor_host.services.get(&slot) else {
-                        continue;
-                    };
-                    if let Some((width, height)) = service.take_editor_resize_request()
-                        && let Ok(size) = sp_vst3::sdk::Vst3EditorSize::from_sdk(width, height)
-                    {
-                        open.window.resize(size.width, size.height);
-                    }
+            }
+            for (&slot, open) in &editor_host.windows {
+                let Some(service) = editor_host.services.get(&slot) else {
+                    continue;
+                };
+                if let Some((width, height)) = service.take_editor_resize_request()
+                    && let Ok(size) = sp_vst3::sdk::Vst3EditorSize::from_sdk(width, height)
+                {
+                    open.window.resize(size.width, size.height);
                 }
-                // One due picture per pass keeps each pump interval short.
-                let now = Instant::now();
-                if let Some(slot) = editor_host.windows.iter().find_map(|(&slot, open)| {
-                    open.preview_due
-                        .is_some_and(|due| due <= now)
-                        .then_some(slot)
-                }) {
-                    editor_host.capture_preview(slot);
-                }
+            }
+            // One due picture per pass keeps each pump interval short.
+            let now = Instant::now();
+            if let Some(slot) = editor_host.windows.iter().find_map(|(&slot, open)| {
+                open.preview_due
+                    .is_some_and(|due| due <= now)
+                    .then_some(slot)
+            }) {
+                editor_host.capture_preview(slot);
+            }
+            #[cfg(target_os = "macos")]
+            editor_host.service_stream();
+            if editor_host.needs_event_pump() {
                 #[cfg(target_os = "macos")]
-                editor_host.service_stream();
-                if editor_host.needs_event_pump() {
-                    #[cfg(target_os = "macos")]
-                    sp_vst3::editor_window::pump_events(EDITOR_RUN_LOOP_INTERVAL);
-                    #[cfg(any(target_os = "linux", windows))]
-                    editor_host.pump_events();
-                }
+                sp_vst3::editor_window::pump_events(EDITOR_RUN_LOOP_INTERVAL);
+                #[cfg(any(target_os = "linux", windows))]
+                editor_host.pump_events();
             }
         }
-        editor_host.log_service_stats("shutdown");
-        shutdown_requested.store(true, Ordering::Release);
-        // Unblock a pending ownership handoff before joining the processing thread.
-        drop(main_request_rx);
-        drop(main_response_tx);
-        let control_result = control_thread.shutdown().map_err(|error| error.to_string());
-        let (processing_result, runtime) = processing
-            .join()
-            .map_err(|_| "worker processing thread panicked".to_owned())?;
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        for slot in editor_host.windows.keys().copied().collect::<Vec<_>>() {
-            if let Err(error) = editor_host.close_editor(slot) {
-                eprintln!("sp-plugin-worker: could not detach editor on shutdown: {error}");
-            }
+    }
+    shutdown_requested.store(true, Ordering::Release);
+    // Unblock a pending ownership handoff before joining the processing thread.
+    drop(main_request_rx);
+    drop(main_response_tx);
+    let control_result = control_thread.shutdown().map_err(|error| error.to_string());
+    let (processing_result, runtime) = processing
+        .join()
+        .map_err(|_| "worker processing thread panicked".to_owned())?;
+    for slot in editor_host.windows.keys().copied().collect::<Vec<_>>() {
+        if let Err(error) = editor_host.close_editor(slot) {
+            eprintln!("sp-plugin-worker: could not detach editor on shutdown: {error}");
         }
-        // VST3 controller teardown belongs on its loading thread, after native views detach.
-        drop(runtime);
-        control_result?;
-        processing_result
     }
-    #[cfg(not(feature = "sdk"))]
-    {
-        let _ = configuration;
-        Err("worker built without the sdk feature cannot run production mode".to_owned())
-    }
+    // VST3 controller teardown belongs on its loading thread, after native views detach.
+    drop(runtime);
+    control_result?;
+    processing_result
 }
 
-#[cfg(feature = "sdk")]
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -1906,7 +1464,6 @@ fn run_production_processing_thread(
     Ok(())
 }
 
-#[cfg(feature = "sdk")]
 #[allow(
     clippy::too_many_arguments,
     reason = "one command borrows the processing thread's channel endpoints and scheduling state"
@@ -2015,13 +1572,12 @@ fn drain_production_commands(
         runtime
             .as_mut()
             .expect("runtime has one owner")
-            .handle_control(request)
+            .handle_control(&request)
     };
     let _ = endpoint.try_reply(response);
     Ok(())
 }
 
-#[cfg(feature = "sdk")]
 const fn is_editor_operation(operation: ControlOperation) -> bool {
     matches!(
         operation,
@@ -2034,7 +1590,6 @@ const fn is_editor_operation(operation: ControlOperation) -> bool {
 }
 
 /// Reads that the loading thread serves without pausing the processing thread.
-#[cfg(feature = "sdk")]
 const fn is_live_read_operation(operation: ControlOperation) -> bool {
     matches!(
         operation,
@@ -2048,7 +1603,6 @@ const fn is_live_read_operation(operation: ControlOperation) -> bool {
 }
 
 /// Plug-in insert, removal, and reorder while the rack keeps processing.
-#[cfg(feature = "sdk")]
 const fn is_chain_edit(operation: ControlOperation) -> bool {
     matches!(
         operation,
@@ -2059,7 +1613,6 @@ const fn is_chain_edit(operation: ControlOperation) -> bool {
 /// Chooses the loading-thread queue for editor work, live reads, and chain edits. Chunk and
 /// release requests carry a transfer ID; only IDs from the live-capture space belong to the
 /// loading thread.
-#[cfg(feature = "sdk")]
 fn routes_to_loading_thread(request: &ControlRequest) -> bool {
     let transfer_id = match request.operation() {
         ControlOperation::ReadStateChunk => StateChunkRequest::decode(request.payload())
@@ -2079,7 +1632,6 @@ fn routes_to_loading_thread(request: &ControlRequest) -> bool {
 
 /// Slot `i` receives the plug-in previously at `from[i]`: each `current` slot takes the plug-in
 /// from the matching `order` slot, and unlisted slots stay put.
-#[cfg(feature = "sdk")]
 fn slot_permutation(order: &SlotOrder) -> [usize; MAX_PLUGINS_PER_RACK] {
     let mut from = std::array::from_fn(|slot| slot);
     for (&slot, &source) in order.current.iter().zip(&order.order) {
@@ -2088,7 +1640,6 @@ fn slot_permutation(order: &SlotOrder) -> [usize; MAX_PLUGINS_PER_RACK] {
     from
 }
 
-#[cfg(feature = "sdk")]
 fn permute_slot_keys<V>(map: &mut BTreeMap<usize, V>, from: &[usize; MAX_PLUGINS_PER_RACK]) {
     let mut previous = std::mem::take(map);
     for (slot, source) in from.iter().enumerate() {
@@ -2098,15 +1649,12 @@ fn permute_slot_keys<V>(map: &mut BTreeMap<usize, V>, from: &[usize; MAX_PLUGINS
     }
 }
 
-#[cfg(feature = "sdk")]
 const fn is_main_thread_operation(operation: ControlOperation) -> bool {
     matches!(
         operation,
         ControlOperation::RebuildRack
             | ControlOperation::ActivateSlot
             | ControlOperation::DeactivateSlot
-            | ControlOperation::CaptureState
-            | ControlOperation::RestoreState
             | ControlOperation::BeginStateRestore
             | ControlOperation::WriteStateChunk
             | ControlOperation::CommitStateRestore
@@ -2115,14 +1663,12 @@ const fn is_main_thread_operation(operation: ControlOperation) -> bool {
     )
 }
 
-#[cfg(feature = "sdk")]
 enum RequestProgress {
     Idle,
     Retry,
     Processed(u32),
 }
 
-#[cfg(feature = "sdk")]
 #[allow(
     clippy::too_many_arguments,
     reason = "one processing call owns the claimed audio block and its scheduling policy"
@@ -2171,7 +1717,6 @@ fn process_production_request(
     Ok(RequestProgress::Processed(frames))
 }
 
-#[cfg(feature = "sdk")]
 fn publish_worker_telemetry(bank: &SharedBank, runtime: &mut ProductionRuntime) {
     let own = runtime.rack.latency_samples();
     bank.header
@@ -2191,7 +1736,6 @@ fn publish_worker_telemetry(bank: &SharedBank, runtime: &mut ProductionRuntime) 
     {
         if flags != 0 {
             let _ = bank.feedback.publish_restart(slot, flags);
-            runtime.restart_flags_seen |= flags;
             bank.header
                 .worker_restart_requested
                 .fetch_or(flags, Ordering::AcqRel);
@@ -2199,13 +1743,11 @@ fn publish_worker_telemetry(bank: &SharedBank, runtime: &mut ProductionRuntime) 
     }
 }
 
-#[cfg(feature = "sdk")]
 struct Vst3Facade {
     adapter: HostSdkRackAdapter,
     topology: PluginTopology,
     layout: MainBusLayout,
     latency_samples: u32,
-    output_changes: BoundedOutputChanges<512>,
     /// Each block's events, refilled per call. Boxed and reused: a fresh pair is 8 KiB of
     /// initialization per plug-in call.
     events: Box<(
@@ -2214,7 +1756,6 @@ struct Vst3Facade {
     )>,
 }
 
-#[cfg(feature = "sdk")]
 impl Vst3Facade {
     /// Loads the plug-in for `sample_rate` with its default main buses and, when `sidechain` is
     /// set, its first auxiliary input negotiated to stereo and active.
@@ -2226,18 +1767,8 @@ impl Vst3Facade {
         let format = ProcessingFormat::new(f64::from(sample_rate), 256)
             .map_err(|error| error.to_string())?;
         let mut adapter = HostSdkRackAdapter::new();
-        adapter.set_editor_gesture_feedback(false);
         adapter
             .select_module_class(selection, format)
-            .map_err(|error| error.to_string())?;
-        adapter
-            .initialize_component()
-            .map_err(|error| error.to_string())?;
-        adapter
-            .initialize_controller()
-            .map_err(|error| error.to_string())?;
-        adapter
-            .connect_component_controller()
             .map_err(|error| error.to_string())?;
         let buses = adapter
             .discover_buses()
@@ -2287,13 +1818,11 @@ impl Vst3Facade {
             },
             layout,
             latency_samples,
-            output_changes: BoundedOutputChanges::default(),
             events: Box::default(),
         })
     }
 }
 
-#[cfg(feature = "sdk")]
 impl PluginFacade for Vst3Facade {
     fn process(
         &mut self,
@@ -2341,7 +1870,6 @@ impl PluginFacade for Vst3Facade {
                 sample_offset: u16::try_from(event.frame_offset).unwrap_or(u16::MAX),
             });
         }
-        self.output_changes.clear();
         self.adapter
             .process(PluginProcessBlock {
                 frames: request.frame_count,
@@ -2360,7 +1888,6 @@ impl PluginFacade for Vst3Facade {
                 }),
                 midi,
                 parameter_changes: parameters,
-                output_changes: &mut self.output_changes,
             })
             .map_err(|error| PluginRuntimeError::Plugin(error.to_string()))?;
         Ok(())
@@ -2389,38 +1916,6 @@ impl PluginFacade for Vst3Facade {
     ) -> Result<(), PluginRuntimeError> {
         self.adapter
             .set_parameter(parameter_id, normalized)
-            .map_err(|error| PluginRuntimeError::Plugin(error.to_string()))
-    }
-
-    fn parameter_metadata(
-        &mut self,
-        parameter_id: u32,
-    ) -> Result<ParameterMetadata, PluginRuntimeError> {
-        let parameter = self
-            .adapter
-            .parameter_metadata(parameter_id)
-            .map_err(|error| PluginRuntimeError::Plugin(error.to_string()))?;
-        let formatted = self
-            .adapter
-            .format_parameter(parameter.id, parameter.normalized)
-            .unwrap_or_else(|_| format!("{:.3}", parameter.normalized));
-        Ok(ParameterMetadata {
-            id: ParameterId {
-                value: u64::from(parameter.id),
-            },
-            normalized: parameter.normalized,
-            default_normalized: parameter.default_normalized,
-            step_count: parameter.step_count,
-            flags: parameter.flags.0,
-            name: parameter.title,
-            unit: parameter.unit,
-            formatted,
-        })
-    }
-
-    fn read_parameter(&mut self, parameter_id: u32) -> Result<f64, PluginRuntimeError> {
-        self.adapter
-            .read_parameter(parameter_id)
             .map_err(|error| PluginRuntimeError::Plugin(error.to_string()))
     }
 
@@ -2459,7 +1954,6 @@ impl PluginFacade for Vst3Facade {
     }
 }
 
-#[cfg(feature = "sdk")]
 fn translate_midi_event(event: sp_shared_memory::MidiEvent) -> Option<MidiMessage> {
     if event.data_length == 0 || event.data_length > 3 || event.port != 0 {
         return None;
@@ -2503,7 +1997,6 @@ fn translate_midi_event(event: sp_shared_memory::MidiEvent) -> Option<MidiMessag
     }
 }
 
-#[cfg(feature = "sdk")]
 struct ProductionRuntime {
     worker_id: u32,
     sample_rate: u32,
@@ -2516,12 +2009,8 @@ struct ProductionRuntime {
     shutdown_requested: Arc<AtomicBool>,
     /// When the loading thread last began a loop pass, in monotonic ticks.
     loading_pass: Arc<std::sync::atomic::AtomicU64>,
-    // Legacy health RPCs report whether this worker has ever observed a restart. The host's
-    // per-slot cursor, not these RPCs, acknowledges pending maintenance in shared memory.
-    restart_flags_seen: u32,
 }
 
-#[cfg(feature = "sdk")]
 impl ProductionRuntime {
     fn new(
         worker_id: u32,
@@ -2558,7 +2047,6 @@ impl ProductionRuntime {
             state_transfers: StateTransfers::default(),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             loading_pass: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            restart_flags_seen: 0,
         })
     }
 
@@ -2787,7 +2275,7 @@ impl ProductionRuntime {
 
     fn handle_main_thread_control(
         &mut self,
-        request: ControlRequest,
+        request: &ControlRequest,
         host: &mut EditorHost,
     ) -> ControlResponse {
         if matches!(
@@ -2797,25 +2285,17 @@ impl ProductionRuntime {
             host.state_transfers.clear();
         }
 
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-        {
-            return self.handle_control(request);
-        }
-
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        {
-            if matches!(
-                request.operation(),
-                ControlOperation::RebuildRack | ControlOperation::Shutdown
-            ) {
-                for slot in host.windows.keys().copied().collect::<Vec<_>>() {
-                    if let Err(error) = host.close_editor(slot) {
-                        return Self::response(&request, Err(error));
-                    }
+        if matches!(
+            request.operation(),
+            ControlOperation::RebuildRack | ControlOperation::Shutdown
+        ) {
+            for slot in host.windows.keys().copied().collect::<Vec<_>>() {
+                if let Err(error) = host.close_editor(slot) {
+                    return Self::response(request, Err(error));
                 }
             }
-            self.handle_control(request)
         }
+        self.handle_control(request)
     }
 
     fn unsupported(request: &ControlRequest, message: &str) -> ControlResponse {
@@ -2839,8 +2319,7 @@ impl ProductionRuntime {
                 &payload,
             ),
             Err(message) => {
-                let unsupported =
-                    message.contains("unsupported") || message.contains("does not expose");
+                let unsupported = message.contains("unsupported");
                 ControlResponse::error(
                     request.request_id(),
                     request.target(),
@@ -2877,15 +2356,14 @@ impl ProductionRuntime {
             .expect("static error response")
         })
     }
-}
 
-#[cfg(feature = "sdk")]
-impl ProcessingControlHandler for ProductionRuntime {
+    /// Produces exactly one response for the received request, on the dedicated processing
+    /// thread. It performs no control I/O; [`ProcessingControlEndpoint`] carries that.
     #[allow(
         clippy::too_many_lines,
         reason = "flat dispatch over every control operation reads clearest in one match"
     )]
-    fn handle_control(&mut self, request: ControlRequest) -> ControlResponse {
+    fn handle_control(&mut self, request: &ControlRequest) -> ControlResponse {
         if matches!(
             request.operation(),
             ControlOperation::RebuildRack | ControlOperation::Shutdown
@@ -2893,13 +2371,10 @@ impl ProcessingControlHandler for ProductionRuntime {
             self.state_transfers.clear();
         }
         let result = match request.operation() {
-            ControlOperation::PreloadPlugin => {
-                return Self::unsupported(&request, "LoadPlugin loads and inserts in one step");
-            }
             ControlOperation::RebuildRack => RackTopology::decode(request.payload())
                 .map_err(|error| error.to_string())
                 .and_then(|topology| self.rebuild_rack(topology)),
-            ControlOperation::ActivateSlot => Self::slot_index(&request)
+            ControlOperation::ActivateSlot => Self::slot_index(request)
                 .and_then(|slot| {
                     if self.state_transfers.holds_slot(slot) {
                         return Err("state transfer must finish before activation".to_owned());
@@ -2909,14 +2384,14 @@ impl ProcessingControlHandler for ProductionRuntime {
                         .map_err(|error| error.to_string())
                 })
                 .map(|()| Vec::new()),
-            ControlOperation::DeactivateSlot => Self::slot_index(&request)
+            ControlOperation::DeactivateSlot => Self::slot_index(request)
                 .and_then(|slot| {
                     self.rack
                         .set_active(slot, false)
                         .map_err(|error| error.to_string())
                 })
                 .map(|()| Vec::new()),
-            ControlOperation::SetSlotBypass => Self::slot_index(&request).and_then(|slot| {
+            ControlOperation::SetSlotBypass => Self::slot_index(request).and_then(|slot| {
                 Bypass::decode(request.payload())
                     .map_err(|error| error.to_string())
                     .and_then(|bypass| {
@@ -2926,53 +2401,7 @@ impl ProcessingControlHandler for ProductionRuntime {
                     })
                     .map(|()| Vec::new())
             }),
-            ControlOperation::SetRackBypass => Bypass::decode(request.payload())
-                .map(|bypass| {
-                    self.rack.set_rack_bypassed(bypass.enabled);
-                    Vec::new()
-                })
-                .map_err(|error| error.to_string()),
-            ControlOperation::ParameterMetadata => Self::slot_index(&request).and_then(|slot| {
-                ParameterId::decode(request.payload())
-                    .map_err(|error| error.to_string())
-                    .and_then(|id| {
-                        u32::try_from(id.value)
-                            .map_err(|_| "parameter ID exceeds VST3 u32 range".to_owned())
-                            .and_then(|id| {
-                                self.rack
-                                    .parameter_metadata(slot, id)
-                                    .map_err(|error| error.to_string())
-                            })
-                            .and_then(|metadata| {
-                                metadata.encode().map_err(|error| error.to_string())
-                            })
-                    })
-            }),
-            ControlOperation::ReadParameter => Self::slot_index(&request).and_then(|slot| {
-                ParameterId::decode(request.payload())
-                    .map_err(|error| error.to_string())
-                    .and_then(|id| {
-                        u32::try_from(id.value)
-                            .map_err(|_| "parameter ID exceeds VST3 u32 range".to_owned())
-                            .and_then(|id| {
-                                self.rack
-                                    .read_parameter(slot, id)
-                                    .map_err(|error| error.to_string())
-                            })
-                            .and_then(|normalized| {
-                                ParameterWrite { id, normalized }
-                                    .encode()
-                                    .map_err(|error| error.to_string())
-                            })
-                    })
-            }),
-            ControlOperation::BeginParameterGesture | ControlOperation::EndParameterGesture => {
-                return Self::unsupported(
-                    &request,
-                    "vst3-host does not expose host-initiated IComponentHandler beginEdit/endEdit",
-                );
-            }
-            ControlOperation::WriteParameter => Self::slot_index(&request).and_then(|slot| {
+            ControlOperation::WriteParameter => Self::slot_index(request).and_then(|slot| {
                 ParameterWrite::decode(request.payload())
                     .map_err(|error| error.to_string())
                     .and_then(|write| {
@@ -2986,37 +2415,7 @@ impl ProcessingControlHandler for ProductionRuntime {
                             .map(|()| Vec::new())
                     })
             }),
-            ControlOperation::CaptureState => Self::slot_index(&request)
-                .and_then(|slot| {
-                    self.rack
-                        .capture_state(slot)
-                        .map_err(|error| error.to_string())
-                })
-                .and_then(|state| {
-                    StateRestore {
-                        component: state.component,
-                        controller: state.controller,
-                    }
-                    .encode()
-                    .map_err(|error| error.to_string())
-                }),
-            ControlOperation::RestoreState => Self::slot_index(&request).and_then(|slot| {
-                StateRestore::decode(request.payload())
-                    .map_err(|error| error.to_string())
-                    .and_then(|state| {
-                        self.rack
-                            .restore_state(
-                                slot,
-                                &PluginState {
-                                    component: state.component,
-                                    controller: state.controller,
-                                },
-                            )
-                            .map_err(|error| error.to_string())
-                    })
-                    .map(|()| Vec::new())
-            }),
-            ControlOperation::BeginStateRestore => self.inactive_slot(&request).and_then(|slot| {
+            ControlOperation::BeginStateRestore => self.inactive_slot(request).and_then(|slot| {
                 let lengths = StateTransferLengths::decode(request.payload())
                     .map_err(|error| error.to_string())?;
                 let descriptor = self.state_transfers.begin_restore(
@@ -3032,7 +2431,7 @@ impl ProcessingControlHandler for ProductionRuntime {
                 .encode()
                 .map_err(|error| error.to_string())
             }),
-            ControlOperation::WriteStateChunk => self.inactive_slot(&request).and_then(|slot| {
+            ControlOperation::WriteStateChunk => self.inactive_slot(request).and_then(|slot| {
                 let chunk = StateChunkWrite::decode(request.payload())
                     .map_err(|error| error.to_string())?;
                 self.state_transfers.write_chunk(
@@ -3044,7 +2443,7 @@ impl ProcessingControlHandler for ProductionRuntime {
                 )?;
                 Ok(Vec::new())
             }),
-            ControlOperation::CommitStateRestore => self.inactive_slot(&request).and_then(|slot| {
+            ControlOperation::CommitStateRestore => self.inactive_slot(request).and_then(|slot| {
                 let transfer = StateTransferId::decode(request.payload())
                     .map_err(|error| error.to_string())?;
                 let state = self.state_transfers.commit_restore(slot, transfer.id)?;
@@ -3054,7 +2453,7 @@ impl ProcessingControlHandler for ProductionRuntime {
                 Ok(Vec::new())
             }),
             ControlOperation::ReleaseStateTransfer => {
-                self.inactive_slot(&request).and_then(|slot| {
+                self.inactive_slot(request).and_then(|slot| {
                     let transfer = StateTransferId::decode(request.payload())
                         .map_err(|error| error.to_string())?;
                     self.state_transfers.release(slot, transfer.id)?;
@@ -3069,37 +2468,14 @@ impl ProcessingControlHandler for ProductionRuntime {
             | ControlOperation::BeginStateCapture
             | ControlOperation::ReadStateChunk
             | ControlOperation::ReadParameters
+            | ControlOperation::ParameterMetadata
+            | ControlOperation::ReadParameter
             | ControlOperation::LoadPlugin
             | ControlOperation::UnloadSlot
             | ControlOperation::ReorderRack => {
-                return Self::unsupported(&request, "loading-thread operation missed its routing");
+                return Self::unsupported(request, "loading-thread operation missed its routing");
             }
-            ControlOperation::NotifyLatency => Ok(u64::from(self.rack.latency_samples())
-                .to_le_bytes()
-                .to_vec()),
-            ControlOperation::NotifyRestart => RestartReport {
-                requested: self.restart_flags_seen != 0,
-                reason: 0,
-            }
-            .encode()
-            .map_err(|error| error.to_string()),
-            ControlOperation::QueryHealth => HealthReport {
-                online: true,
-                current_slot: self
-                    .rack
-                    .current_slot()
-                    .and_then(|slot| SlotIdentity::new(u64::try_from(slot + 1).ok()?).ok()),
-                latency_samples: self.rack.latency_samples(),
-                restart_requested: self.restart_flags_seen != 0,
-            }
-            .encode()
-            .map_err(|error| error.to_string()),
-            ControlOperation::QuerySlotAttribution => Ok(self
-                .rack
-                .current_slot()
-                .map_or(0, |slot| u64::try_from(slot + 1).unwrap_or(0))
-                .to_le_bytes()
-                .to_vec()),
+            ControlOperation::QueryHealth => Ok(Vec::new()),
             ControlOperation::Shutdown => {
                 self.shutdown_requested.store(true, Ordering::Release);
                 Ok(Vec::new())
@@ -3109,23 +2485,16 @@ impl ProcessingControlHandler for ProductionRuntime {
                 .and_then(|target| self.rechain(&target))
                 .map(|()| Vec::new()),
         };
-        Self::response(&request, result)
+        Self::response(request, result)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sp_shared_memory::{MAX_FRAMES, SlotState};
 
     const BANK_NAME: &str = "/superposition-test";
 
-    #[test]
-    fn no_arguments_print_usage_mode() {
-        assert_eq!(parse_worker_startup(Vec::<String>::new()).unwrap(), None);
-    }
-
-    #[cfg(feature = "sdk")]
     #[test]
     fn editor_operations_use_independent_main_thread_routing() {
         assert!(is_editor_operation(ControlOperation::OpenNativeEditor));
@@ -3148,7 +2517,6 @@ mod tests {
         assert!(!is_main_thread_operation(ControlOperation::ReadParameters));
         assert!(is_live_read_operation(ControlOperation::ReadParameters));
         assert!(is_live_read_operation(ControlOperation::BeginStateCapture));
-        assert!(is_main_thread_operation(ControlOperation::CaptureState));
         assert!(!is_main_thread_operation(ControlOperation::WriteParameter));
         assert!(!is_main_thread_operation(ControlOperation::QueryHealth));
         assert!(is_main_thread_operation(ControlOperation::Shutdown));
@@ -3177,12 +2545,15 @@ mod tests {
             "--class-id",
             "example-class",
         ];
-        let startup = parse_worker_startup(arguments)
-            .expect("production arguments parse")
-            .expect("startup");
-        let WorkerStartup::Production(configuration) = startup else {
-            panic!("expected production worker startup");
+        let parse = |arguments: &[&str]| {
+            parse_worker_arguments(
+                &arguments
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+            )
         };
+        let configuration = parse(&arguments).expect("production arguments parse");
         assert_eq!(configuration.rack_index, 3);
         assert_eq!(configuration.rack_generation, 11);
         assert_eq!(configuration.bank_index, 1);
@@ -3192,175 +2563,29 @@ mod tests {
 
         let mut unsupported_rate = arguments;
         unsupported_rate[14] = "44100";
-        assert!(parse_worker_startup(unsupported_rate).is_err());
+        assert!(parse(&unsupported_rate).is_err());
 
         // Found in Lambda: the worker took only rack indexes 0 to 7, so the ninth rack of a
         // host never started. It takes every index of the control protocol.
         let mut last_rack = arguments;
         last_rack[6] = "63";
-        assert!(parse_worker_startup(last_rack).is_ok());
+        assert!(parse(&last_rack).is_ok());
         let mut no_such_rack = arguments;
         no_such_rack[6] = "64";
-        assert!(parse_worker_startup(no_such_rack).is_err());
+        assert!(parse(&no_such_rack).is_err());
 
-        assert!(
-            parse_worker_startup([
-                "--worker",
-                "--bank",
-                BANK_NAME,
-                WORKER_ID_OPTION,
-                "7",
-                "--rack-index",
-                "3",
-                "--rack-generation",
-                "11",
-                "--bank-generation",
-                "17",
-                "--sample-rate",
-                "48000",
-                BUNDLE_OPTION,
-                "Example.vst3",
-                "--class-id",
-                "example-class",
-            ])
-            .is_err()
-        );
-    }
-
-    fn standalone(arguments: &[&str]) -> Result<StandaloneWorkerConfiguration, String> {
-        match parse_worker_startup(arguments.iter().copied())? {
-            Some(WorkerStartup::Standalone(configuration)) => Ok(configuration),
-            other => panic!("expected standalone worker startup, got {other:?}"),
+        // Without `--bank-index 1`.
+        let missing = [&arguments[..9], &arguments[11..]].concat();
+        assert!(parse(&missing).is_err());
+        assert!(parse(&arguments[1..]).is_err(), "--worker is required");
+        assert!(parse(&arguments[..arguments.len() - 1]).is_err());
+        assert!(parse(&[&arguments[..], &[WORKER_ID_OPTION, "8"]].concat()).is_err());
+        assert!(parse(&[&arguments[..], &["--fault-mode", "none"]].concat()).is_err());
+        for reserved in ["0", "4294967293", "4294967294", "4294967295"] {
+            let mut reserved_id = arguments;
+            reserved_id[4] = reserved;
+            assert!(parse(&reserved_id).is_err());
         }
-    }
-
-    #[test]
-    fn standalone_arguments_parse_bank_worker_and_optional_bundle() {
-        let configuration = standalone(&[
-            "--bank",
-            BANK_NAME,
-            WORKER_ID_OPTION,
-            "7",
-            BUNDLE_OPTION,
-            "Example.vst3",
-        ])
-        .expect("standalone arguments parse");
-        assert_eq!(configuration.bank_name, BANK_NAME);
-        assert_eq!(configuration.worker_id, 7);
-        assert_eq!(
-            configuration.bundle,
-            Some(Vst3BundlePath::new("Example.vst3"))
-        );
-
-        let without_bundle =
-            standalone(&["--bank", BANK_NAME, WORKER_ID_OPTION, "7"]).expect("bundle is optional");
-        assert_eq!(without_bundle.bundle, None);
-    }
-
-    #[test]
-    fn readiness_is_newline_terminated_and_flush_failures_propagate() {
-        let mut output = Vec::new();
-        publish_readiness(&mut output).unwrap();
-        assert_eq!(output, format!("{WORKER_READY_LINE}\n").as_bytes());
-
-        let error = publish_readiness(FlushFailure).unwrap_err();
-        assert!(error.contains("could not flush readiness"));
-    }
-
-    #[test]
-    fn host_watchdog_accepts_eof_or_an_explicit_shutdown_byte() {
-        wait_for_host_shutdown(io::empty()).unwrap();
-        wait_for_host_shutdown(io::Cursor::new([1_u8])).unwrap();
-    }
-
-    struct FlushFailure;
-
-    impl io::Write for FlushFailure {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Err(io::Error::other("synthetic flush failure"))
-        }
-    }
-
-    #[test]
-    fn standalone_parser_rejects_missing_duplicate_unknown_and_reserved_worker_ids() {
-        assert!(standalone(&["--bank", BANK_NAME]).is_err());
-        assert!(standalone(&["--bank", BANK_NAME, WORKER_ID_OPTION]).is_err());
-        assert!(
-            standalone(&[
-                "--bank",
-                BANK_NAME,
-                WORKER_ID_OPTION,
-                "1",
-                WORKER_ID_OPTION,
-                "2",
-            ])
-            .is_err()
-        );
-        assert!(
-            standalone(&[
-                "--bank",
-                BANK_NAME,
-                WORKER_ID_OPTION,
-                "1",
-                "--fault-mode",
-                "none"
-            ])
-            .is_err()
-        );
-        for worker_id in ["0", "4294967293", "4294967294", "4294967295"] {
-            assert!(standalone(&["--bank", BANK_NAME, WORKER_ID_OPTION, worker_id]).is_err());
-        }
-    }
-
-    #[test]
-    fn bounded_no_op_copy_copies_common_channels_and_zeros_output_only_channels() {
-        let mut slot = BlockSlot::new();
-        slot.input_audio[0][0] = 0.25;
-        slot.input_audio[0][1] = -0.5;
-        slot.input_audio[0][2] = 99.0;
-        slot.output_audio = [[-1.0; MAX_FRAMES]; 2];
-        let ticket = BlockTicket {
-            generation: 1,
-            sequence: 1,
-        };
-        slot.publish_request(
-            ticket,
-            BlockRequest {
-                frame_count: 2,
-                input_channel_count: 1,
-                output_channel_count: 2,
-                midi_event_count: 0,
-                event_count: 0,
-                flags: 0,
-                sidechain_slots: 0,
-            },
-        )
-        .unwrap();
-        slot.claim_for_processing(7).unwrap();
-
-        copy_bounded_audio(&mut slot).unwrap();
-
-        assert!((slot.output_audio[0][0] - 0.25).abs() < f32::EPSILON);
-        assert!((slot.output_audio[0][1] + 0.5).abs() < f32::EPSILON);
-        assert!((slot.output_audio[0][2] + 1.0).abs() < f32::EPSILON);
-        assert!(slot.output_audio[1][0].abs() < f32::EPSILON);
-        assert!(slot.output_audio[1][1].abs() < f32::EPSILON);
-        assert!((slot.output_audio[1][2] + 1.0).abs() < f32::EPSILON);
-        assert_eq!(slot.metadata.state(), Ok(SlotState::Processing));
-    }
-
-    #[test]
-    fn bounded_no_op_copy_rejects_corrupt_counts() {
-        let mut slot = BlockSlot::new();
-        slot.metadata.frame_count = u32::try_from(MAX_FRAMES).unwrap() + 1;
-        assert_eq!(
-            copy_bounded_audio(&mut slot),
-            Err(ProtocolError::InvalidRequest)
-        );
     }
 
     #[test]
@@ -3369,59 +2594,5 @@ mod tests {
         assert!(!heartbeat_due(100, 109, 10));
         assert!(heartbeat_due(100, 110, 10));
         assert!(!heartbeat_due(u64::MAX, 1, 10));
-    }
-
-    #[test]
-    fn normal_timed_processing_copies_audio_and_publishes_ordered_timing() {
-        let clock = MonotonicClock::new().unwrap();
-        let header = ProtocolHeader::new(1, 1);
-        let mut heartbeat = HeartbeatPublisher::new(clock);
-        let mut slot = timed_requested_slot(clock, 1);
-        slot.input_audio[0][0] = 0.75;
-        let configuration = StandaloneWorkerConfiguration {
-            bank_name: BANK_NAME.to_owned(),
-            worker_id: 7,
-            bundle: None,
-        };
-
-        assert!(
-            process_available_request(
-                &mut slot,
-                &header,
-                &configuration,
-                clock,
-                &mut heartbeat,
-                None,
-            )
-            .unwrap()
-        );
-
-        let snapshot = slot.completion_snapshot().unwrap().unwrap();
-        assert!(snapshot.timing.is_valid());
-        assert!(snapshot.timing.request_published_tick > 0);
-        assert!((slot.output_audio[0][0] - 0.75).abs() < f32::EPSILON);
-        slot.consume_completion(snapshot.ticket).unwrap();
-    }
-
-    fn timed_requested_slot(clock: MonotonicClock, sequence: u64) -> BlockSlot {
-        let mut slot = BlockSlot::new();
-        slot.publish_request_at(
-            BlockTicket {
-                generation: 1,
-                sequence,
-            },
-            BlockRequest {
-                frame_count: 2,
-                input_channel_count: 1,
-                output_channel_count: 1,
-                midi_event_count: 0,
-                event_count: 0,
-                flags: 0,
-                sidechain_slots: 0,
-            },
-            clock.now_ticks(),
-        )
-        .unwrap();
-        slot
     }
 }

@@ -60,7 +60,7 @@ fn client_samples() -> Vec<ClientMessage> {
         ClientMessage::Hello {
             version: PROTOCOL_VERSION,
             role: Role::Controller,
-            name: "egui local".into(),
+            name: "local".into(),
         },
         ClientMessage::RequestControl { takeover: true },
         ClientMessage::ReleaseControl,
