@@ -176,7 +176,7 @@ mod tests {
         };
         // Both ends authenticate during `build`, so the server builds on its own thread.
         let server = std::thread::spawn(move || {
-            Builder::unix_stream(server_end)
+            Builder::async_io_unix_stream(server_end)
                 .server(Guid::generate())
                 .and_then(|builder| {
                     builder
@@ -186,7 +186,7 @@ mod tests {
                 .and_then(Builder::build)
                 .expect("fake rtkit")
         });
-        let client = Builder::unix_stream(client_end)
+        let client = Builder::async_io_unix_stream(client_end)
             .p2p()
             .build()
             .expect("client connection");
