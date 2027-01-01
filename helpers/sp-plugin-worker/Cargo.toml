@@ -36,6 +36,8 @@ windows-sys = { version = "0.61.2", features = [
 [dev-dependencies]
 sp-audio-io = { path = "../../crates/sp-audio-io" }
 sp-engine = { path = "../../crates/sp-engine" }
+sp-model = { path = "../../crates/sp-model" }
+sp-rack-lane = { path = "../../crates/sp-rack-lane" }
 sp-supervisor = { path = "../../crates/sp-supervisor" }
 sp-window-stream = { path = "../../crates/sp-window-stream" }
 sp-wine = { path = "../../crates/sp-wine" }
